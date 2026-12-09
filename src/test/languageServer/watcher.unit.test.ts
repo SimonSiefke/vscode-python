@@ -12,8 +12,8 @@ import {
     WorkspaceFolder,
     WorkspaceFoldersChangeEvent,
 } from 'vscode';
+import { LanguageClient } from 'vscode-languageclient/node';
 import { Commands } from '../../client/activation/commands';
-import { LanguageServerClient } from '../../client/activation/common/languageServerClient';
 import { JediLanguageClientFactory } from '../../client/activation/jedi/languageClientFactory';
 import { JediLanguageServerManager } from '../../client/activation/jedi/manager';
 import { NodeLanguageClientFactory } from '../../client/activation/node/languageClientFactory';
@@ -45,6 +45,8 @@ import { LanguageServerWatcher } from '../../client/languageServer/watcher';
 import * as Logging from '../../client/logging';
 import { EnvironmentType, PythonEnvironment } from '../../client/pythonEnvironments/info';
 
+type Restartable = { restartLanguageServer(): Promise<void> };
+
 suite('Language server watcher lifetime', () => {
     const sandbox = sinon.createSandbox();
 
@@ -53,6 +55,7 @@ suite('Language server watcher lifetime', () => {
     function createWatcher(languageServer = LanguageServerType.None, pylance?: Partial<Extension<PylanceApi>>) {
         const disposables: IDisposable[] = [];
         const resource = Uri.file('/project');
+        const otherResource = Uri.file('/other');
         const firstInterpreter: PythonEnvironment = {
             path: '/python/one',
             architecture: Architecture.x64,
@@ -63,15 +66,25 @@ suite('Language server watcher lifetime', () => {
         let interpreter = firstInterpreter;
         let interpreterNumber = 1;
         let lookupInterpreter = async () => interpreter;
+        const subscription = () => ({ dispose: () => {} });
         const interpreterService = TypeMoq.Mock.ofType<IInterpreterService>();
         interpreterService.setup((s) => s.getActiveInterpreter(TypeMoq.It.isAny())).returns(() => lookupInterpreter());
+        interpreterService
+            .setup((s) => s.onDidChangeInterpreterInformation(TypeMoq.It.isAny(), TypeMoq.It.isAny()))
+            .returns(subscription);
         const workspace = TypeMoq.Mock.ofType<IWorkspaceService>();
-        const workspaceFolder = { uri: resource, name: 'project', index: 0 };
-        workspace.setup((w) => w.workspaceFolders).returns(() => [workspaceFolder]);
+        const workspaceFolders = [
+            { uri: resource, name: 'project', index: 0 },
+            { uri: otherResource, name: 'other', index: 1 },
+        ];
+        workspace.setup((w) => w.workspaceFolders).returns(() => workspaceFolders.slice(0, 1));
         workspace.setup((w) => w.isTrusted).returns(() => true);
-        workspace.setup((w) => w.getWorkspaceFolder(TypeMoq.It.isAny())).returns(() => workspaceFolder);
-        const subscription = () => ({ dispose: () => {} });
+        workspace
+            .setup((w) => w.getWorkspaceFolder(TypeMoq.It.isAny()))
+            .returns((uri: Uri) => workspaceFolders.find((folder) => folder.uri.fsPath === uri?.fsPath));
         workspace.setup((w) => w.onDidGrantWorkspaceTrust(TypeMoq.It.isAny())).returns(subscription);
+        workspace.setup((w) => w.onDidChangeConfiguration(TypeMoq.It.isAny())).returns(subscription);
+        workspace.setup((w) => w.onDidChangeWorkspaceFolders(TypeMoq.It.isAny())).returns(subscription);
         const interpreterPath = TypeMoq.Mock.ofType<IInterpreterPathService>();
         interpreterPath.setup((i) => i.onDidChange(TypeMoq.It.isAny())).returns(subscription);
         const environment = TypeMoq.Mock.ofType<IEnvironmentVariablesProvider>();
@@ -82,20 +95,26 @@ suite('Language server watcher lifetime', () => {
         settings.setup((s) => s.autoComplete).returns(() => ({ extraPaths: [] }));
         const configuration = TypeMoq.Mock.ofType<IConfigurationService>();
         configuration.setup((c) => c.getSettings(TypeMoq.It.isAny())).returns(() => settings.object);
-        const commands = TypeMoq.Mock.ofType<ICommandManager>();
-        let restart: (() => void) | undefined;
-        commands
-            .setup((c) => c.registerCommand(Commands.RestartLS, TypeMoq.It.isAny()))
-            .returns((_command, run) => {
-                restart = run;
+        // Like VS Code, registering a command id that is still registered throws.
+        const registeredCommands = new Map<string, () => void>();
+        const commands = ({
+            registerCommand: (id: string, run: () => void) => {
+                if (registeredCommands.has(id)) {
+                    throw new Error(`command '${id}' already exists`);
+                }
+                registeredCommands.set(id, run);
                 return {
                     dispose: () => {
-                        restart = undefined;
+                        if (registeredCommands.get(id) === run) {
+                            registeredCommands.delete(id);
+                        }
                     },
                 };
-            });
+            },
+        } as unknown) as ICommandManager;
         const extensions = TypeMoq.Mock.ofType<IExtensions>();
         extensions.setup((x) => x.getExtension(PYLANCE_EXTENSION_ID)).returns(() => pylance as Extension<PylanceApi>);
+        extensions.setup((x) => x.onDidChange(TypeMoq.It.isAny())).returns(subscription);
         const watcher = new LanguageServerWatcher(
             TypeMoq.Mock.ofType<IServiceContainer>().object,
             TypeMoq.Mock.ofType<ILanguageServerOutputChannel>().object,
@@ -106,7 +125,7 @@ suite('Language server watcher lifetime', () => {
             interpreterService.object,
             environment.object,
             workspace.object,
-            commands.object,
+            commands,
             TypeMoq.Mock.ofType<IFileSystem>().object,
             extensions.object,
             TypeMoq.Mock.ofType<IApplicationShell>().object,
@@ -116,6 +135,7 @@ suite('Language server watcher lifetime', () => {
             watcher,
             disposables,
             resource,
+            otherResource,
             changeInterpreter: () => {
                 interpreter = { ...firstInterpreter, path: `/python/${++interpreterNumber}` };
             },
@@ -125,16 +145,40 @@ suite('Language server watcher lifetime', () => {
             setLanguageServer: (type: LanguageServerType) => {
                 languageServer = type;
             },
-            changeLanguageServer: (type: LanguageServerType) => {
+            // The refresh that a python.languageServer configuration change runs for the workspace folder.
+            changeLanguageServer: (type: LanguageServerType): Promise<void> => {
                 languageServer = type;
-                return watcher['onDidChangeConfiguration']({
-                    affectsConfiguration: (section) => section === 'python.languageServer',
-                });
+                return watcher['refreshLanguageServer'](resource);
             },
             restart: () => {
-                assert.ok(restart);
-                restart();
+                const run = registeredCommands.get(Commands.RestartLS);
+                assert.ok(run);
+                run();
             },
+        };
+    }
+
+    function createCompanion() {
+        return { isEnabled: () => true, start: sandbox.stub().resolves(), stop: sandbox.stub().resolves() };
+    }
+
+    function companionExtension(client: ReturnType<typeof createCompanion>): Partial<Extension<PylanceApi>> {
+        return ({
+            packageJSON: { version: '1' },
+            exports: { client },
+            isActive: true,
+        } as unknown) as Partial<Extension<PylanceApi>>;
+    }
+
+    function createNativeClient(start: () => Promise<void> = async () => {}) {
+        return {
+            onNotification: () => {},
+            onTelemetry: () => {},
+            onRequest: () => ({ dispose: () => {} }),
+            sendNotification: async () => {},
+            stop: sandbox.stub().resolves(),
+            dispose: sandbox.stub().resolves(),
+            start: sandbox.spy(start),
         };
     }
 
@@ -156,6 +200,38 @@ suite('Language server watcher lifetime', () => {
         } finally {
             await Promise.all(disposables.map((disposable) => disposable.dispose()));
         }
+        assert.strictEqual(watcher['activeLanguageServers'].size, 0);
+    });
+
+    test('Repeated Pylance/None switches release every retired manager', async () => {
+        const companion = createCompanion();
+        const { watcher, disposables, resource, changeLanguageServer } = createWatcher(
+            LanguageServerType.Node,
+            companionExtension(companion),
+        );
+        try {
+            watcher.register();
+            await watcher.startLanguageServer(LanguageServerType.Node, resource);
+            const registeredDisposables = disposables.length;
+            const retired = new Set<ILanguageServerExtensionManager>();
+            for (let cycle = 0; cycle < 17; cycle += 1) {
+                retired.add(await watcher.get(resource));
+                await changeLanguageServer(LanguageServerType.None);
+                retired.add(await watcher.get(resource));
+                await changeLanguageServer(LanguageServerType.Node);
+            }
+            const activeServer = await watcher.get(resource);
+            assert.strictEqual(retired.size, 34);
+            assert.ok(!retired.has(activeServer));
+            assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [activeServer]);
+            assert.deepStrictEqual([...watcher['workspaceLanguageServers'].keys()], ['Pylance']);
+            assert.strictEqual(disposables.length, registeredDisposables);
+            sinon.assert.callCount(companion.start, 18);
+            sinon.assert.callCount(companion.stop, 17);
+        } finally {
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+        sinon.assert.callCount(companion.stop, 18);
         assert.strictEqual(watcher['activeLanguageServers'].size, 0);
     });
 
@@ -250,8 +326,7 @@ suite('Language server watcher lifetime', () => {
     test('Replacing Pylance completes while startup is waiting to acquire the client', async () => {
         const acquiring = createDeferred();
         const release = createDeferred();
-        const start = sandbox.stub().resolves();
-        const client = { isEnabled: () => true, start, stop: sandbox.stub().resolves() };
+        const client = createCompanion();
         const extension = {
             packageJSON: { version: '1' },
             exports: { client },
@@ -265,7 +340,7 @@ suite('Language server watcher lifetime', () => {
         };
         const { watcher, disposables, resource, changeLanguageServer } = createWatcher(
             LanguageServerType.Node,
-            extension,
+            (extension as unknown) as Partial<Extension<PylanceApi>>,
         );
         const starting = watcher.startLanguageServer(LanguageServerType.Node, resource);
         try {
@@ -279,291 +354,188 @@ suite('Language server watcher lifetime', () => {
 
             release.resolve();
             await starting;
-            assert.ok(start.notCalled);
+            sinon.assert.notCalled(client.start);
             assert.strictEqual(watcher.languageServerType, LanguageServerType.None);
             await changeLanguageServer(LanguageServerType.Node);
-            assert.ok(start.calledOnce);
+            const activeServer = await watcher.get(resource);
+            assert.ok(activeServer instanceof PylanceLSExtensionManager);
+            assert.notStrictEqual(activeServer, oldServer);
+            assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [activeServer]);
+            sinon.assert.calledOnce(client.start);
         } finally {
             release.resolve();
             await Promise.all([starting, ...disposables.map((disposable) => disposable.dispose())]);
         }
     });
 
+    for (const type of [LanguageServerType.Jedi, LanguageServerType.Node]) {
+        test(`Replacement and shutdown complete while a native ${type} client never finishes starting`, async () => {
+            const startEntered = createDeferred();
+            const finishStart = createDeferred();
+            const client = createNativeClient(async () => {
+                startEntered.resolve();
+                await finishStart.promise;
+            });
+            const factory =
+                type === LanguageServerType.Jedi
+                    ? sandbox.stub(JediLanguageClientFactory.prototype, 'createLanguageClient')
+                    : sandbox.stub(NodeLanguageClientFactory.prototype, 'createLanguageClient');
+            factory.resolves((client as unknown) as LanguageClient);
+            const { watcher, disposables, resource, changeLanguageServer } = createWatcher(type, {
+                packageJSON: { version: '1' },
+                exports: { client: { isEnabled: () => false, start: async () => {}, stop: async () => {} } },
+                isActive: true,
+            });
+            const startup = watcher.startLanguageServer(type, resource);
+            try {
+                await Promise.race([startEntered.promise, startup]);
+                assert.ok(startEntered.completed);
+                const oldServer = await watcher.get(resource);
+
+                await changeLanguageServer(LanguageServerType.None);
+                assert.ok((await watcher.get(resource)) instanceof NoneLSExtensionManager);
+                assert.strictEqual(watcher['activeLanguageServers'].has(oldServer), false);
+                await Promise.all(disposables.map((disposable) => disposable.dispose()));
+                assert.strictEqual(watcher['activeLanguageServers'].size, 0);
+                assert.strictEqual(finishStart.completed, false);
+
+                // The client that finishes starting after its manager retired is disposed instead of published.
+                finishStart.resolve();
+                await startup;
+                sinon.assert.calledOnce(factory);
+                sinon.assert.calledOnce(client.dispose);
+                assert.strictEqual(watcher.languageServerType, LanguageServerType.None);
+            } finally {
+                finishStart.resolve();
+                await Promise.all([startup, ...disposables.map((disposable) => disposable.dispose())]);
+            }
+        });
+    }
+
     test('Retiring a manager prevents a pending Restart Language Server command from reviving it', async () => {
         const stopping = createDeferred();
         const release = createDeferred();
-        const stop = sandbox.stub().resolves();
-        stop.onFirstCall().callsFake(async () => {
+        const companion = createCompanion();
+        companion.stop.onFirstCall().callsFake(async () => {
             stopping.resolve();
             await release.promise;
         });
-        const start = sandbox.stub().resolves();
+        const restartLanguageServer = sandbox.spy(
+            (NodeLanguageServerManager.prototype as unknown) as Restartable,
+            'restartLanguageServer',
+        );
         const { watcher, disposables, resource, changeLanguageServer, restart } = createWatcher(
             LanguageServerType.Node,
-            {
-                packageJSON: { version: '1' },
-                exports: { client: { isEnabled: () => true, start, stop } },
-                isActive: true,
-            },
+            companionExtension(companion),
         );
         try {
             await watcher.startLanguageServer(LanguageServerType.Node, resource);
-            const oldServer = (await watcher.get(resource)) as PylanceLSExtensionManager;
+            const oldServer = await watcher.get(resource);
             restart();
-            const restarting = oldServer.serverManager['restarting'];
+            const restarting = restartLanguageServer.firstCall.returnValue;
             await Promise.race([stopping.promise, restarting]);
             assert.ok(stopping.completed);
             const switchToNone = changeLanguageServer(LanguageServerType.None);
             release.resolve();
             await Promise.all([switchToNone, restarting]);
 
-            assert.ok(start.calledOnce);
-            assert.ok(stop.calledOnce);
+            sinon.assert.calledOnce(companion.start);
+            sinon.assert.calledOnce(companion.stop);
             assert.ok((await watcher.get(resource)) instanceof NoneLSExtensionManager);
             assert.strictEqual(watcher['activeLanguageServers'].has(oldServer), false);
             await changeLanguageServer(LanguageServerType.Node);
             assert.notStrictEqual(await watcher.get(resource), oldServer);
-            assert.ok(start.calledTwice);
+            sinon.assert.calledTwice(companion.start);
         } finally {
             release.resolve();
             await Promise.all(disposables.map((disposable) => disposable.dispose()));
         }
     });
 
-    test('Repeated restart commands share one manager while Pylance companion startup is pending', async () => {
-        const firstStartEntered = createDeferred();
-        const finishFirstStart = createDeferred();
-        let queued = Promise.resolve();
-        const enqueue = (operation: () => Promise<void>) => {
-            queued = queued.then(operation);
-            return queued;
-        };
-        const start = sandbox.stub().callsFake(() => enqueue(async () => {}));
-        start.onFirstCall().callsFake(() =>
-            enqueue(async () => {
-                firstStartEntered.resolve();
-                await finishFirstStart.promise;
-            }),
-        );
-        const stop = sandbox.spy(async () => {
-            // The companion returns once the stop is enqueued.
-            void enqueue(async () => {});
-        });
-        const { watcher, disposables, resource, restart } = createWatcher(LanguageServerType.Node, {
-            packageJSON: { version: '1' },
-            exports: { client: { isEnabled: () => true, start, stop } },
-            isActive: true,
-        });
-        const startup = watcher.startLanguageServer(LanguageServerType.Node, resource);
-        try {
-            await Promise.race([firstStartEntered.promise, startup]);
-            assert.ok(firstStartEntered.completed);
-            const manager = (await watcher.get(resource)) as PylanceLSExtensionManager;
-            restart();
-            const restarting = manager.serverManager['restarting'];
-            assert.ok(restarting);
-            restart();
-            restart();
-
-            assert.strictEqual(manager.serverManager['restarting'], restarting);
-            assert.strictEqual(await watcher.get(resource), manager);
-            sinon.assert.calledOnce(start);
-            sinon.assert.notCalled(stop);
-
-            finishFirstStart.resolve();
-            await Promise.all([startup, restarting]);
-            assert.strictEqual(await watcher.get(resource), manager);
-            assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [manager]);
-            sinon.assert.calledOnce(stop);
-            sinon.assert.calledTwice(start);
-        } finally {
-            finishFirstStart.resolve();
-            await Promise.all([startup, ...disposables.map((disposable) => disposable.dispose())]);
-            await queued;
-        }
-    });
-
-    test('A failed companion stop keeps the manager and allows the restart command to retry the same API', async () => {
+    test('A failed companion stop keeps the manager and its Restart Language Server command working', async () => {
         const failure = new Error('Companion stop failed');
-        const start = sandbox.stub().resolves();
-        const stop = sandbox.stub().resolves();
-        stop.onFirstCall().rejects(failure);
-        const { watcher, disposables, resource, restart } = createWatcher(LanguageServerType.Node, {
-            packageJSON: { version: '1' },
-            exports: { client: { isEnabled: () => true, start, stop } },
-            isActive: true,
-        });
+        const companion = createCompanion();
+        companion.stop.onFirstCall().rejects(failure);
+        const restartLanguageServer = sandbox.spy(
+            (NodeLanguageServerManager.prototype as unknown) as Restartable,
+            'restartLanguageServer',
+        );
+        const { watcher, disposables, resource, restart } = createWatcher(
+            LanguageServerType.Node,
+            companionExtension(companion),
+        );
         try {
             await watcher.startLanguageServer(LanguageServerType.Node, resource);
-            const manager = (await watcher.get(resource)) as PylanceLSExtensionManager;
-            await assert.rejects(
-                watcher['onDidChangeConfiguration']({
-                    affectsConfiguration: (section) => section === 'python.analysis.pylanceLspClientEnabled',
-                }),
-                failure,
-            );
+            const manager = await watcher.get(resource);
+            await assert.rejects(watcher['refreshLanguageServer'](resource, /* forced */ true), failure);
             assert.strictEqual(await watcher.get(resource), manager);
             assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [manager]);
-            sinon.assert.calledOnce(start);
-            sinon.assert.calledOnce(stop);
+            sinon.assert.calledOnce(companion.start);
+            sinon.assert.calledOnce(companion.stop);
 
             restart();
-            const restarting = manager.serverManager['restarting'];
-            assert.ok(restarting);
-            await restarting;
+            await restartLanguageServer.firstCall.returnValue;
             assert.strictEqual(await watcher.get(resource), manager);
-            sinon.assert.calledTwice(stop);
-            sinon.assert.calledTwice(start);
+            sinon.assert.calledTwice(companion.start);
         } finally {
             await Promise.all(disposables.map((disposable) => disposable.dispose()));
         }
+        assert.strictEqual(watcher['activeLanguageServers'].size, 0);
     });
 
-    for (const type of [LanguageServerType.Jedi, LanguageServerType.Node]) {
-        test(`Restart Language Server replaces stalled native ${type} startup and a stalled restart`, async () => {
-            const finishFirstStartup = createDeferred();
-            const finishRestart = createDeferred();
-            const firstStartupEntered = createDeferred();
-            const restartEntered = createDeferred();
-            const createClient = (start: () => Promise<void>) => ({
-                onNotification: () => {},
-                onTelemetry: () => {},
-                onRequest: () => ({ dispose: () => {} }),
-                cancelStartup: sandbox.spy(),
-                stop: sandbox.stub().resolves(),
-                dispose: sandbox.stub().resolves(),
-                start: sandbox.spy(start),
+    for (const target of [LanguageServerType.None, LanguageServerType.Jedi]) {
+        test(`Activating another folder while Pylance retires for a switch to ${target} keeps the retiring manager`, async () => {
+            const stopping = createDeferred();
+            const release = createDeferred();
+            const companion = createCompanion();
+            companion.stop.callsFake(async () => {
+                stopping.resolve();
+                await release.promise;
             });
-            const firstClient = createClient(async () => {
-                firstStartupEntered.resolve();
-                await finishFirstStartup.promise;
-            });
-            const secondClient = createClient(async () => {});
-            const stalledRestart = createClient(async () => {
-                restartEntered.resolve();
-                await finishRestart.promise;
-            });
-            const fourthClient = createClient(async () => {});
-            const factory =
-                type === LanguageServerType.Jedi
-                    ? sandbox.stub(JediLanguageClientFactory.prototype, 'createLanguageClient')
-                    : sandbox.stub(NodeLanguageClientFactory.prototype, 'createLanguageClient');
-            [firstClient, secondClient, stalledRestart, fourthClient].forEach((client, index) => {
-                factory.onCall(index).resolves((client as unknown) as LanguageServerClient);
-            });
-
-            const { watcher, disposables, resource, restart } = createWatcher(type, {
-                packageJSON: { version: '1' },
-                exports: { client: { isEnabled: () => false, start: async () => {}, stop: async () => {} } },
-                isActive: true,
-            });
-            const refresh = sandbox.spy(
-                (watcher as unknown) as { refreshLanguageServer(resource: Uri, forced: boolean): Promise<void> },
-                'refreshLanguageServer',
+            const jediClient = createNativeClient();
+            const jediFactory = sandbox
+                .stub(JediLanguageClientFactory.prototype, 'createLanguageClient')
+                .resolves((jediClient as unknown) as LanguageClient);
+            const { watcher, disposables, resource, otherResource, changeLanguageServer } = createWatcher(
+                LanguageServerType.Node,
+                companionExtension(companion),
             );
-            const startup = watcher.startLanguageServer(type, resource);
             try {
-                await Promise.race([firstStartupEntered.promise, startup]);
-                assert.ok(firstStartupEntered.completed);
-                const firstManager = await watcher.get(resource);
-                restart();
-                sinon.assert.calledOnce(refresh);
-                await refresh.firstCall.returnValue;
-                const replacement = (await watcher.get(resource)) as JediLSExtensionManager | PylanceLSExtensionManager;
-                assert.notStrictEqual(replacement, firstManager);
-                assert.strictEqual(finishFirstStartup.completed, false);
-                sinon.assert.called(firstClient.cancelStartup);
-                sinon.assert.calledOnce(secondClient.start);
-                finishFirstStartup.resolve();
-                await startup;
-                assert.strictEqual(await watcher.get(resource), replacement);
+                await watcher.activate(resource);
+                const pylanceServer = await watcher.get(resource);
+                const switching = changeLanguageServer(target);
+                await Promise.race([stopping.promise, switching]);
+                assert.ok(stopping.completed);
 
-                restart();
-                const { restarting } = (replacement.serverManager as unknown) as { restarting?: Promise<void> };
-                assert.ok(restarting);
-                await Promise.race([restartEntered.promise, restarting]);
-                assert.ok(restartEntered.completed);
-                restart();
-                sinon.assert.calledTwice(refresh);
-                await refresh.secondCall.returnValue;
-                const finalManager = await watcher.get(resource);
-                assert.notStrictEqual(finalManager, replacement);
-                assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [finalManager]);
-                assert.strictEqual(finishRestart.completed, false);
-                sinon.assert.calledOnce(secondClient.stop);
-                sinon.assert.called(stalledRestart.cancelStartup);
-                sinon.assert.calledOnce(fourthClient.start);
+                // Opening a file from a folder that has not been activated yet still uses the published type.
+                const activating = watcher.activate(otherResource);
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                assert.ok(watcher['activeLanguageServers'].get(pylanceServer)?.shutdown);
+                release.resolve();
+                await Promise.all([switching, activating]);
 
-                finishRestart.resolve();
-                await restarting;
-                assert.strictEqual(await watcher.get(resource), finalManager);
+                sinon.assert.calledOnce(companion.start);
+                sinon.assert.calledOnce(companion.stop);
+                assert.strictEqual(watcher.languageServerType, target);
+                const activeServer = await watcher.get(resource);
+                assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [activeServer]);
+                if (target === LanguageServerType.Jedi) {
+                    assert.ok(activeServer instanceof JediLSExtensionManager);
+                    assert.deepStrictEqual([...watcher['workspaceLanguageServers'].keys()], [resource.fsPath]);
+                    sinon.assert.calledOnce(jediFactory);
+                    sinon.assert.calledOnce(jediClient.start);
+                } else {
+                    assert.ok(activeServer instanceof NoneLSExtensionManager);
+                    assert.deepStrictEqual([...watcher['workspaceLanguageServers'].keys()], ['None']);
+                    sinon.assert.notCalled(jediFactory);
+                }
             } finally {
-                finishFirstStartup.resolve();
-                finishRestart.resolve();
-                await Promise.all([startup, ...disposables.map((disposable) => disposable.dispose())]);
+                release.resolve();
+                await Promise.all(disposables.map((disposable) => disposable.dispose()));
             }
+            sinon.assert.calledOnce(companion.stop);
         });
     }
-
-    test('An unrelated configuration event leaves the current manager running', async () => {
-        const { watcher, disposables, resource, setLanguageServer } = createWatcher();
-        const stop = sandbox.spy(NoneLSExtensionManager.prototype, 'stopLanguageServer');
-        const start = sandbox.stub(PylanceLSExtensionManager.prototype, 'startLanguageServer').resolves();
-        sandbox.stub(PylanceLSExtensionManager.prototype, 'canStartLanguageServer').returns(true);
-        try {
-            await watcher.startLanguageServer(LanguageServerType.None, resource);
-            const manager = await watcher.get(resource);
-            setLanguageServer(LanguageServerType.Node);
-
-            const affectsConfiguration = sandbox.spy((_section: string, _resource?: Uri) => false);
-            await watcher['onDidChangeConfiguration']({ affectsConfiguration });
-            sinon.assert.calledWithExactly(affectsConfiguration, 'python.languageServer', resource);
-            sinon.assert.notCalled(stop);
-            sinon.assert.notCalled(start);
-            assert.strictEqual(await watcher.get(resource), manager);
-        } finally {
-            await Promise.all(disposables.map((disposable) => disposable.dispose()));
-        }
-    });
-
-    test('A setting change back to Pylance takes precedence over a pending switch to None', async () => {
-        const stopping = createDeferred();
-        const release = createDeferred();
-        const stop = sandbox.stub().resolves();
-        stop.onFirstCall().callsFake(async () => {
-            stopping.resolve();
-            await release.promise;
-        });
-        const start = sandbox.stub().resolves();
-        const startNone = sandbox.spy(NoneLSExtensionManager.prototype, 'startLanguageServer');
-        const { watcher, disposables, resource, changeLanguageServer } = createWatcher(LanguageServerType.Node, {
-            packageJSON: { version: '1' },
-            exports: { client: { isEnabled: () => true, start, stop } },
-            isActive: true,
-        });
-        try {
-            await watcher.startLanguageServer(LanguageServerType.Node, resource);
-            const oldServer = await watcher.get(resource);
-            const switchToNone = changeLanguageServer(LanguageServerType.None);
-            await Promise.race([stopping.promise, switchToNone]);
-            assert.ok(stopping.completed);
-            const switchBack = changeLanguageServer(LanguageServerType.Node);
-            release.resolve();
-            await Promise.all([switchToNone, switchBack]);
-
-            const activeServer = await watcher.get(resource);
-            assert.ok(activeServer instanceof PylanceLSExtensionManager);
-            assert.notStrictEqual(activeServer, oldServer);
-            assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [activeServer]);
-            assert.strictEqual(watcher.languageServerType, LanguageServerType.Node);
-            assert.ok(stop.calledOnce);
-            assert.ok(start.calledTwice);
-            assert.ok(startNone.notCalled);
-        } finally {
-            release.resolve();
-            await Promise.all(disposables.map((disposable) => disposable.dispose()));
-        }
-    });
 });
 
 suite('Language server watcher', () => {
@@ -893,6 +865,68 @@ suite('Language server watcher', () => {
         assert.ok(languageServerNotAvailableStub.calledOnce);
     });
 
+    test('When the config settings change, but the python.languageServer setting is not affected, the watcher should not restart the language server', async () => {
+        let onDidChangeConfigListener: (event: ConfigurationChangeEvent) => Promise<void> = () => Promise.resolve();
+
+        const workspaceService = ({
+            getWorkspaceFolder: (uri: Uri) => ({ uri }),
+            onDidChangeConfiguration: (listener: (event: ConfigurationChangeEvent) => Promise<void>) => {
+                onDidChangeConfigListener = listener;
+            },
+            onDidChangeWorkspaceFolders: () => {
+                /* do nothing */
+            },
+        } as unknown) as IWorkspaceService;
+
+        watcher = new LanguageServerWatcher(
+            {} as IServiceContainer,
+            {} as ILanguageServerOutputChannel,
+            {
+                getSettings: () => ({ languageServer: LanguageServerType.None }),
+            } as IConfigurationService,
+            {} as IExperimentService,
+            ({
+                getActiveWorkspaceUri: () => undefined,
+            } as unknown) as IInterpreterHelper,
+            ({
+                onDidChange: () => {
+                    /* do nothing */
+                },
+            } as unknown) as IInterpreterPathService,
+            ({
+                getActiveInterpreter: () => 'python',
+                onDidChangeInterpreterInformation: () => {
+                    /* do nothing */
+                },
+            } as unknown) as IInterpreterService,
+            {} as IEnvironmentVariablesProvider,
+            workspaceService,
+            ({
+                registerCommand: () => {
+                    /* do nothing */
+                },
+            } as unknown) as ICommandManager,
+            {} as IFileSystem,
+            ({
+                getExtension: () => undefined,
+                onDidChange: () => {
+                    /* do nothing */
+                },
+            } as unknown) as IExtensions,
+            {} as IApplicationShell,
+            disposables,
+        );
+        watcher.register();
+        const startLanguageServerSpy = sandbox.spy(watcher, 'startLanguageServer');
+
+        await watcher.startLanguageServer(LanguageServerType.None);
+
+        await onDidChangeConfigListener({ affectsConfiguration: () => false });
+
+        // Check that startLanguageServer was only called once: When we called it above.
+        assert.ok(startLanguageServerSpy.calledOnce);
+    });
+
     test('When the config settings change, and the python.languageServer setting is affected, the watcher should restart the language server', async () => {
         let onDidChangeConfigListener: (event: ConfigurationChangeEvent) => Promise<void> = () => Promise.resolve();
 
@@ -907,10 +941,12 @@ suite('Language server watcher', () => {
             workspaceFolders: [{ uri: Uri.parse('workspace') }],
         } as unknown) as IWorkspaceService;
 
-        const settings = { languageServer: LanguageServerType.None };
+        const getSettingsStub = sandbox.stub();
+        getSettingsStub.onFirstCall().returns({ languageServer: LanguageServerType.None });
+        getSettingsStub.onSecondCall().returns({ languageServer: LanguageServerType.Node });
 
         const configService = ({
-            getSettings: () => settings,
+            getSettings: getSettingsStub,
         } as unknown) as IConfigurationService;
 
         watcher = new LanguageServerWatcher(
@@ -927,7 +963,7 @@ suite('Language server watcher', () => {
                 },
             } as unknown) as IInterpreterPathService,
             ({
-                getActiveInterpreter: () => undefined,
+                getActiveInterpreter: () => 'python',
                 onDidChangeInterpreterInformation: () => {
                     /* do nothing */
                 },
@@ -951,17 +987,15 @@ suite('Language server watcher', () => {
         );
         watcher.register();
 
-        sandbox.stub(PylanceLSExtensionManager.prototype, 'canStartLanguageServer').returns(true);
-        const start = sandbox.stub(PylanceLSExtensionManager.prototype, 'startLanguageServer').resolves();
-        const stop = sandbox.spy(NoneLSExtensionManager.prototype, 'stopLanguageServer');
+        // Use a fake here so we don't actually start up language servers.
+        const startLanguageServerFake = sandbox.fake.resolves(undefined);
+        sandbox.replace(watcher, 'startLanguageServer', startLanguageServerFake);
         await watcher.startLanguageServer(LanguageServerType.None);
-        settings.languageServer = LanguageServerType.Node;
 
         await onDidChangeConfigListener({ affectsConfiguration: () => true });
 
-        assert.ok(stop.calledOnce);
-        assert.ok(start.calledOnce);
-        assert.strictEqual(watcher.languageServerType, LanguageServerType.Node);
+        // Check that startLanguageServer was called twice: When we called it above, and implicitly because of the event.
+        assert.ok(startLanguageServerFake.calledTwice);
     });
 
     test('When starting a language server with a Python 2.7 interpreter and the python.languageServer setting is Jedi, do not instantiate a language server', async () => {

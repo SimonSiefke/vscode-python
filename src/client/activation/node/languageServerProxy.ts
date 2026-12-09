@@ -7,7 +7,6 @@ import {
     Disposable,
     LanguageClient,
     LanguageClientOptions,
-    State,
 } from 'vscode-languageclient/node';
 
 import { Extension } from 'vscode';
@@ -18,7 +17,6 @@ import { captureTelemetry, sendTelemetryEvent } from '../../telemetry';
 import { EventName } from '../../telemetry/constants';
 import { FileBasedCancellationStrategy } from '../common/cancellationUtils';
 import { ProgressReporting } from '../progress';
-import { LanguageServerClient } from '../common/languageServerClient';
 import { ILanguageClientFactory, ILanguageServerProxy } from '../types';
 import { traceDecoratorError, traceDecoratorVerbose, traceError } from '../../logging';
 import { IWorkspaceService } from '../../common/application/types';
@@ -52,13 +50,9 @@ namespace GetExperimentValue {
 }
 
 export class NodeLanguageServerProxy implements ILanguageServerProxy {
-    public languageClient: LanguageServerClient | undefined;
+    public languageClient: LanguageClient | undefined;
 
     private cancellationStrategy: FileBasedCancellationStrategy | undefined;
-
-    private startingClient?: LanguageServerClient;
-
-    private stopping?: Promise<void>;
 
     private closed = false;
 
@@ -110,13 +104,7 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
         const api = extension?.exports;
         if (api && api.client && api.client.isEnabled()) {
             this.pylanceApi = api;
-            try {
-                await api.client.start();
-            } catch (error) {
-                if (!this.closed) {
-                    throw error;
-                }
-            }
+            await api.client.start();
             return;
         }
 
@@ -136,31 +124,21 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
             }),
         );
 
-        this.startingClient = client;
-        try {
-            await client.start();
-            if (!this.closed) {
-                this.languageClient = client;
-            }
-        } catch (error) {
-            if (!this.closed) {
-                throw error;
-            }
-        } finally {
-            this.startingClient = undefined;
-            if (this.closed) {
-                await client.dispose().catch(() => undefined);
-            }
+        await client.start();
+        if (this.closed) {
+            // A stop that ran while the client was starting could not reach it.
+            await client.dispose().catch(() => undefined);
+            return;
         }
+
+        this.languageClient = client;
     }
 
-    public get usesPylanceClientApi(): boolean {
-        return this.pylanceApi !== undefined;
-    }
-
+    /**
+     * Stops the language server and prevents any pending or later start from publishing a client.
+     */
     public async close(): Promise<void> {
         this.closed = true;
-        this.startingClient?.cancelStartup();
         try {
             await this.stop();
         } catch (error) {
@@ -169,22 +147,12 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
         }
     }
 
-    public stop(): Promise<void> {
-        if (!this.stopping) {
-            this.stopping = Promise.resolve()
-                .then(() => this.stopClient())
-                .finally(() => {
-                    this.stopping = undefined;
-                });
-        }
-        return this.stopping;
-    }
-
-    @traceDecoratorVerbose('Stopping language server')
-    private async stopClient(): Promise<void> {
+    @traceDecoratorVerbose('Disposing language server')
+    public async stop(): Promise<void> {
         if (this.pylanceApi) {
-            await this.pylanceApi.client!.stop();
+            const api = this.pylanceApi;
             this.pylanceApi = undefined;
+            await api.client!.stop();
         }
 
         while (this.disposables.length > 0) {
@@ -196,15 +164,11 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
             const client = this.languageClient;
             this.languageClient = undefined;
 
-            if (client.state === State.Starting) {
-                client.cancelStartup();
-            } else {
-                try {
-                    await client.stop();
-                    await client.dispose();
-                } catch (ex) {
-                    traceError('Stopping language client failed', ex);
-                }
+            try {
+                await client.stop();
+                await client.dispose();
+            } catch (ex) {
+                traceError('Stopping language client failed', ex);
             }
         }
 

@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 import '../../common/extensions';
-import { Disposable, LanguageClient, LanguageClientOptions, State } from 'vscode-languageclient/node';
+import { Disposable, LanguageClient, LanguageClientOptions } from 'vscode-languageclient/node';
 
 import { ChildProcess } from 'child_process';
 import { Resource } from '../../common/types';
@@ -11,17 +11,12 @@ import { captureTelemetry } from '../../telemetry';
 import { EventName } from '../../telemetry/constants';
 import { JediLanguageClientMiddleware } from './languageClientMiddleware';
 import { ProgressReporting } from '../progress';
-import { LanguageServerClient } from '../common/languageServerClient';
 import { ILanguageClientFactory, ILanguageServerProxy } from '../types';
 import { killPid } from '../../common/process/rawProcessApis';
 import { traceDecoratorError, traceDecoratorVerbose, traceError } from '../../logging';
 
 export class JediLanguageServerProxy implements ILanguageServerProxy {
-    private languageClient: LanguageServerClient | undefined;
-
-    private startingClient?: LanguageServerClient;
-
-    private stopping?: Promise<void>;
+    private languageClient: LanguageClient | undefined;
 
     private closed = false;
 
@@ -66,45 +61,29 @@ export class JediLanguageServerProxy implements ILanguageServerProxy {
                 return;
             }
             this.registerHandlers(client);
-            this.startingClient = client;
-            try {
-                await client.start();
-                if (!this.closed) {
-                    this.languageClient = client;
-                }
-            } finally {
-                this.startingClient = undefined;
-                if (this.closed) {
-                    await client.dispose().catch(() => undefined);
-                }
+            await client.start();
+            if (this.closed) {
+                // A stop that ran while the client was starting could not reach it.
+                await client.dispose().catch(() => undefined);
+                return;
             }
+            this.languageClient = client;
         } catch (ex) {
-            if (!this.closed) {
-                traceError('Failed to start language server:', ex);
-                throw new Error('Launching Jedi language server using python failed, see output.');
-            }
+            traceError('Failed to start language server:', ex);
+            throw new Error('Launching Jedi language server using python failed, see output.');
         }
     }
 
+    /**
+     * Stops the language server and prevents any pending or later start from publishing a client.
+     */
     public close(): Promise<void> {
         this.closed = true;
-        this.startingClient?.cancelStartup();
         return this.stop();
     }
 
-    public stop(): Promise<void> {
-        if (!this.stopping) {
-            this.stopping = Promise.resolve()
-                .then(() => this.stopClient())
-                .finally(() => {
-                    this.stopping = undefined;
-                });
-        }
-        return this.stopping;
-    }
-
     @traceDecoratorVerbose('Stopping language server')
-    private async stopClient(): Promise<void> {
+    public async stop(): Promise<void> {
         while (this.disposables.length > 0) {
             const d = this.disposables.shift()!;
             d.dispose();
@@ -113,10 +92,6 @@ export class JediLanguageServerProxy implements ILanguageServerProxy {
         if (this.languageClient) {
             const client = this.languageClient;
             this.languageClient = undefined;
-            if (client.state === State.Starting) {
-                client.cancelStartup();
-                return;
-            }
 
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const pid: number | undefined = ((client as any)._serverProcess as ChildProcess)?.pid;

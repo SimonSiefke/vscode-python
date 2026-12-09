@@ -40,7 +40,6 @@ export class JediLSExtensionManager implements IDisposable, ILanguageServerExten
         interpreterService: IInterpreterService,
         environmentService: IEnvironmentVariablesProvider,
         commandManager: ICommandManager,
-        replaceStartingServer?: () => Promise<void>,
     ) {
         this.analysisOptions = new JediLanguageServerAnalysisOptions(
             environmentService,
@@ -55,7 +54,6 @@ export class JediLSExtensionManager implements IDisposable, ILanguageServerExten
             this.analysisOptions,
             this.serverProxy,
             commandManager,
-            replaceStartingServer,
         );
     }
 

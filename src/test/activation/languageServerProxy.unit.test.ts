@@ -4,8 +4,7 @@
 import * as assert from 'assert';
 import * as sinon from 'sinon';
 import { Extension } from 'vscode';
-import { State } from 'vscode-languageclient/node';
-import { LanguageServerClient } from '../../client/activation/common/languageServerClient';
+import { LanguageClient } from 'vscode-languageclient/node';
 import { JediLanguageServerProxy } from '../../client/activation/jedi/languageServerProxy';
 import { NodeLanguageServerProxy } from '../../client/activation/node/languageServerProxy';
 import { PylanceApi } from '../../client/activation/node/pylanceApi';
@@ -65,7 +64,7 @@ for (const { name, create } of proxyTypes) {
                 createLanguageClient: async () => {
                     factoryEntered.resolve();
                     await releaseFactory.promise;
-                    return (client as unknown) as LanguageServerClient;
+                    return (client as unknown) as LanguageClient;
                 },
             };
             const { proxy, getClient } = create(factory);
@@ -90,30 +89,29 @@ for (const { name, create } of proxyTypes) {
             }
         });
 
-        test('Closing cancels initialization and disposes the client after a late start', async () => {
-            const initializing = createDeferred();
+        test('Closing during startup returns without waiting and disposes the client once it has started', async () => {
+            const starting = createDeferred();
             const finishStartup = createDeferred();
             const client = {
                 onNotification: () => {},
                 onTelemetry: () => {},
                 onRequest: () => ({ dispose: () => {} }),
-                cancelStartup: sinon.spy(),
                 stop: sinon.stub().resolves(),
                 dispose: sinon.stub().resolves(),
                 start: async () => {
-                    initializing.resolve();
+                    starting.resolve();
                     await finishStartup.promise;
                 },
             };
-            const factory = { createLanguageClient: async () => (client as unknown) as LanguageServerClient };
+            const factory = { createLanguageClient: async () => (client as unknown) as LanguageClient };
             const { proxy, getClient } = create(factory);
             const startup = proxy.start(undefined, undefined, {});
             try {
-                await Promise.race([initializing.promise, startup]);
-                assert.ok(initializing.completed);
+                await Promise.race([starting.promise, startup]);
+                assert.ok(starting.completed);
                 await proxy.close();
-                sinon.assert.calledOnce(client.cancelStartup);
                 assert.strictEqual(finishStartup.completed, false);
+                sinon.assert.notCalled(client.dispose);
 
                 finishStartup.resolve();
                 await startup;
@@ -125,26 +123,23 @@ for (const { name, create } of proxyTypes) {
             }
         });
 
-        test('Closing cancels a published client that has started an automatic restart', async () => {
+        test('Stopping without closing keeps a later start working', async () => {
             const client = {
                 onNotification: () => {},
                 onTelemetry: () => {},
                 onRequest: () => ({ dispose: () => {} }),
-                state: State.Running,
-                cancelStartup: sinon.spy(),
                 stop: sinon.stub().resolves(),
+                dispose: sinon.stub().resolves(),
                 start: sinon.stub().resolves(),
             };
-            const factory = { createLanguageClient: async () => (client as unknown) as LanguageServerClient };
+            const factory = { createLanguageClient: async () => (client as unknown) as LanguageClient };
             const { proxy, getClient } = create(factory);
             try {
                 await proxy.start(undefined, undefined, {});
+                await proxy.stop();
+                await proxy.start(undefined, undefined, {});
+                sinon.assert.calledTwice(client.start);
                 assert.strictEqual(getClient(), client);
-                client.state = State.Starting;
-                await proxy.close();
-                sinon.assert.calledOnce(client.cancelStartup);
-                sinon.assert.notCalled(client.stop);
-                assert.strictEqual(getClient(), undefined);
             } finally {
                 await proxy.close();
             }

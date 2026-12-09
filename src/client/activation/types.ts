@@ -4,11 +4,10 @@
 'use strict';
 
 import { Event } from 'vscode';
-import { LanguageClientOptions } from 'vscode-languageclient/node';
+import { LanguageClient, LanguageClientOptions } from 'vscode-languageclient/node';
 import type { IDisposable, ILogOutputChannel, Resource } from '../common/types';
 import { StopWatch } from '../common/utils/stopWatch';
 import { PythonEnvironment } from '../pythonEnvironments/info';
-import { LanguageServerClient } from './common/languageServerClient';
 
 export const IExtensionActivationManager = Symbol('IExtensionActivationManager');
 /**
@@ -59,7 +58,7 @@ export interface ILanguageClientFactory {
         interpreter: PythonEnvironment | undefined,
         clientOptions: LanguageClientOptions,
         env?: NodeJS.ProcessEnv,
-    ): Promise<LanguageServerClient>;
+    ): Promise<LanguageClient>;
 }
 export const ILanguageServerAnalysisOptions = Symbol('ILanguageServerAnalysisOptions');
 export interface ILanguageServerAnalysisOptions extends IDisposable {
