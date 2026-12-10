@@ -362,7 +362,9 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
                 }
                 languageServer.dispose();
             } else {
-                // Keep the live manager reachable so a later refresh or command can retry the stop.
+                // Keep the manager and its Restart Language Server command. A later refresh replaces the manager,
+                // and shutdown releases it. The proxy has already dropped the companion API, so a retry cannot
+                // stop the companion again.
                 lifetime.retirement = undefined;
             }
         }
