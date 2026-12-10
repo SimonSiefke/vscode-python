@@ -70,8 +70,7 @@ export class JediLSExtensionManager implements IDisposable, ILanguageServerExten
     }
 
     async stopLanguageServer(): Promise<void> {
-        this.serverManager.disconnect();
-        await this.serverProxy.stop();
+        await this.serverManager.stop();
     }
 
     // eslint-disable-next-line class-methods-use-this

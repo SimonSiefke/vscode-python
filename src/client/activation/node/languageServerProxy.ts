@@ -54,6 +54,8 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
 
     private cancellationStrategy: FileBasedCancellationStrategy | undefined;
 
+    private closed = false;
+
     private readonly disposables: Disposable[] = [];
 
     private lsVersion: string | undefined;
@@ -77,7 +79,7 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
 
     @traceDecoratorVerbose('Disposing language server')
     public dispose(): void {
-        this.stop().ignoreErrors();
+        this.close().ignoreErrors();
     }
 
     @traceDecoratorError('Failed to start language server')
@@ -94,6 +96,9 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
         options: LanguageClientOptions,
     ): Promise<void> {
         const extension = await this.getPylanceExtension();
+        if (this.closed) {
+            return;
+        }
         this.lsVersion = extension?.packageJSON.version || '0';
 
         const api = extension?.exports;
@@ -107,6 +112,10 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
         options.connectionOptions = { cancellationStrategy: this.cancellationStrategy };
 
         const client = await this.factory.createLanguageClient(resource, interpreter, options);
+        if (this.closed) {
+            await client.dispose();
+            return;
+        }
         this.registerHandlers(client, resource);
 
         this.disposables.push(
@@ -116,8 +125,26 @@ export class NodeLanguageServerProxy implements ILanguageServerProxy {
         );
 
         await client.start();
+        if (this.closed) {
+            // A stop that ran while the client was starting could not reach it.
+            await client.dispose().catch(() => undefined);
+            return;
+        }
 
         this.languageClient = client;
+    }
+
+    /**
+     * Stops the language server and prevents any pending or later start from publishing a client.
+     */
+    public async close(): Promise<void> {
+        this.closed = true;
+        try {
+            await this.stop();
+        } catch (error) {
+            this.closed = false;
+            throw error;
+        }
     }
 
     @traceDecoratorVerbose('Disposing language server')

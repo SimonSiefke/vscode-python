@@ -18,6 +18,8 @@ import { traceDecoratorError, traceDecoratorVerbose, traceError } from '../../lo
 export class JediLanguageServerProxy implements ILanguageServerProxy {
     private languageClient: LanguageClient | undefined;
 
+    private closed = false;
+
     private readonly disposables: Disposable[] = [];
 
     private lsVersion: string | undefined;
@@ -32,7 +34,7 @@ export class JediLanguageServerProxy implements ILanguageServerProxy {
 
     @traceDecoratorVerbose('Disposing language server')
     public dispose(): void {
-        this.stop().ignoreErrors();
+        this.close().ignoreErrors();
     }
 
     @traceDecoratorError('Failed to start language server')
@@ -54,13 +56,30 @@ export class JediLanguageServerProxy implements ILanguageServerProxy {
 
         try {
             const client = await this.factory.createLanguageClient(resource, interpreter, options);
+            if (this.closed) {
+                await client.dispose();
+                return;
+            }
             this.registerHandlers(client);
             await client.start();
+            if (this.closed) {
+                // A stop that ran while the client was starting could not reach it.
+                await client.dispose().catch(() => undefined);
+                return;
+            }
             this.languageClient = client;
         } catch (ex) {
             traceError('Failed to start language server:', ex);
             throw new Error('Launching Jedi language server using python failed, see output.');
         }
+    }
+
+    /**
+     * Stops the language server and prevents any pending or later start from publishing a client.
+     */
+    public close(): Promise<void> {
+        this.closed = true;
+        return this.stop();
     }
 
     @traceDecoratorVerbose('Stopping language server')

@@ -81,6 +81,7 @@ export interface ILanguageServerProxy extends IDisposable {
         options: LanguageClientOptions,
     ): Promise<void>;
     stop(): Promise<void>;
+    close(): Promise<void>;
     /**
      * Sends a request to LS so as to load other extensions.
      * This is used as a plugin loader mechanism.

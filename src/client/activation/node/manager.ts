@@ -27,6 +27,8 @@ export class NodeLanguageServerManager implements ILanguageServerManager {
 
     private connected = false;
 
+    private closed = false;
+
     private lsVersion: string | undefined;
 
     private started = false;
@@ -56,8 +58,8 @@ export class NodeLanguageServerManager implements ILanguageServerManager {
     }
 
     public dispose(): void {
-        this.stopLanguageServer().ignoreErrors();
-        NodeLanguageServerManager.commandDispose.dispose();
+        this.stop().ignoreErrors();
+        NodeLanguageServerManager.commandDispose?.dispose();
         this.disposables.forEach((d) => d.dispose());
     }
 
@@ -79,8 +81,28 @@ export class NodeLanguageServerManager implements ILanguageServerManager {
         this.started = true;
     }
 
+    /**
+     * Stops the language server for good. Pending and later starts or restarts of this manager do nothing.
+     * If stopping fails, the manager stays usable so that the stop can be retried.
+     */
+    public async stop(): Promise<void> {
+        this.closed = true;
+        const wasConnected = this.connected;
+        this.disconnect();
+        try {
+            await this.languageServerProxy.close();
+        } catch (error) {
+            this.closed = false;
+            // The current middleware stays disconnected, but a restart connects the middleware it creates.
+            if (wasConnected) {
+                this.connect();
+            }
+            throw error;
+        }
+    }
+
     public connect(): void {
-        if (!this.connected) {
+        if (!this.closed && !this.connected) {
             this.connected = true;
             this.middleware?.connect();
         }
@@ -102,6 +124,9 @@ export class NodeLanguageServerManager implements ILanguageServerManager {
     @traceDecoratorError('Failed to restart language server')
     @traceDecoratorVerbose('Restarting language server')
     protected async restartLanguageServer(): Promise<void> {
+        if (this.closed) {
+            return;
+        }
         await this.stopLanguageServer();
         await this.startLanguageServer();
     }
@@ -115,7 +140,13 @@ export class NodeLanguageServerManager implements ILanguageServerManager {
     )
     @traceDecoratorVerbose('Starting language server')
     protected async startLanguageServer(): Promise<void> {
+        if (this.closed) {
+            return;
+        }
         const options = await this.analysisOptions.getAnalysisOptions();
+        if (this.closed) {
+            return;
+        }
         this.middleware = new NodeLanguageClientMiddleware(this.serviceContainer, this.lsVersion);
         options.middleware = this.middleware;
 

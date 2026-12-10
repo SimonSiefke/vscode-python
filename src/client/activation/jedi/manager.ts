@@ -31,6 +31,8 @@ export class JediLanguageServerManager implements ILanguageServerManager {
 
     private connected = false;
 
+    private closed = false;
+
     private lsVersion: string | undefined;
 
     constructor(
@@ -54,8 +56,8 @@ export class JediLanguageServerManager implements ILanguageServerManager {
     }
 
     public dispose(): void {
-        this.stopLanguageServer().ignoreErrors();
-        JediLanguageServerManager.commandDispose.dispose();
+        this.stop().ignoreErrors();
+        JediLanguageServerManager.commandDispose?.dispose();
         this.disposables.forEach((d) => d.dispose());
     }
 
@@ -83,12 +85,24 @@ export class JediLanguageServerManager implements ILanguageServerManager {
             traceVerbose('Failed to get jedi-language-server version: ', ex);
         }
 
+        if (this.closed) {
+            return;
+        }
         await this.analysisOptions.initialize(resource, interpreter);
         await this.startLanguageServer();
     }
 
+    /**
+     * Stops the language server for good. Pending and later starts or restarts of this manager do nothing.
+     */
+    public stop(): Promise<void> {
+        this.closed = true;
+        this.disconnect();
+        return this.languageServerProxy.close();
+    }
+
     public connect(): void {
-        if (!this.connected) {
+        if (!this.closed && !this.connected) {
             this.connected = true;
             this.middleware?.connect();
         }
@@ -109,6 +123,9 @@ export class JediLanguageServerManager implements ILanguageServerManager {
     @traceDecoratorError('Failed to restart language server')
     @traceDecoratorVerbose('Restarting language server')
     protected async restartLanguageServer(): Promise<void> {
+        if (this.closed) {
+            return;
+        }
         await this.stopLanguageServer();
         await this.startLanguageServer();
     }
@@ -122,7 +139,13 @@ export class JediLanguageServerManager implements ILanguageServerManager {
     )
     @traceDecoratorVerbose('Starting language server')
     protected async startLanguageServer(): Promise<void> {
+        if (this.closed) {
+            return;
+        }
         const options = await this.analysisOptions.getAnalysisOptions();
+        if (this.closed) {
+            return;
+        }
         this.middleware = new JediLanguageClientMiddleware(this.serviceContainer, this.lsVersion);
         options.middleware = this.middleware;
 

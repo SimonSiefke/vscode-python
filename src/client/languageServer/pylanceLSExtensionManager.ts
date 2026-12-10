@@ -81,8 +81,7 @@ export class PylanceLSExtensionManager implements IDisposable, ILanguageServerEx
     }
 
     async stopLanguageServer(): Promise<void> {
-        this.serverManager.disconnect();
-        await this.serverProxy.stop();
+        await this.serverManager.stop();
     }
 
     canStartLanguageServer(): boolean {
