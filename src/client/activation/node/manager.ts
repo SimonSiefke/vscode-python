@@ -93,6 +93,7 @@ export class NodeLanguageServerManager implements ILanguageServerManager {
             await this.languageServerProxy.close();
         } catch (error) {
             this.closed = false;
+            // The current middleware stays disconnected, but a restart connects the middleware it creates.
             if (wasConnected) {
                 this.connect();
             }

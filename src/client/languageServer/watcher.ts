@@ -161,8 +161,12 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
 
         // Destroy the old language server if it's different.
         if (currentInterpreter && interpreter !== currentInterpreter) {
+            const joinedRetirement = this.isRetiring(lsResource);
             await this.stopLanguageServer(lsResource);
             if (this.shutdown) {
+                return undefined;
+            }
+            if (joinedRetirement && this.isLanguageServerTypeChanged(languageServerType, lsResource)) {
                 return undefined;
             }
         }
@@ -206,7 +210,7 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
                     break;
                 }
                 await stopping.catch(() => undefined);
-                if (this.shutdown) {
+                if (this.shutdown || this.isLanguageServerTypeChanged(languageServerType, lsResource)) {
                     return undefined;
                 }
                 languageServer = this.workspaceLanguageServers.get(key);
@@ -276,6 +280,25 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
         if (languageServerExtensionManager) {
             await this.retireLanguageServer(languageServerExtensionManager);
         }
+    }
+
+    /**
+     * Whether another caller, such as a refresh for a python.languageServer change, is already retiring
+     * the language server that stopLanguageServer(resource) would stop.
+     */
+    private isRetiring(resource: Resource): boolean {
+        const languageServer = this.workspaceLanguageServers.get(
+            this.getWorkspaceKey(resource, this.languageServerType),
+        );
+        return !!(languageServer && this.activeLanguageServers.get(languageServer)?.shutdown);
+    }
+
+    /**
+     * After joining another caller's retirement, the configured type may have changed. That caller starts the
+     * configured server, so a start of the outgoing type must not recreate it and take its commands.
+     */
+    private isLanguageServerTypeChanged(languageServerType: LanguageServerType, resource: Resource): boolean {
+        return this.configurationService.getSettings(resource).languageServer !== languageServerType;
     }
 
     private async retireLanguageServer(languageServer: ILanguageServerExtensionManager): Promise<void> {
