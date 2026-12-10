@@ -33,7 +33,26 @@ import { StopWatch } from '../common/utils/stopWatch';
 
 interface LanguageServerLifetime {
     readonly key: string;
-    shutdown?: Promise<void>;
+    retirement?: Promise<void>;
+}
+
+/**
+ * The manager that a lifecycle transition settled on, and its start, which continues after the transition's turn.
+ */
+interface LanguageServerActivation {
+    readonly languageServer: ILanguageServerExtensionManager;
+    readonly ready: Promise<void>;
+}
+
+/**
+ * A configuration change refreshes each workspace folder in turn, and the first folder that switches already publishes
+ * the new type. Every folder of the change compares its setting with the type from before the change instead.
+ */
+interface LanguageServerSettingChange {
+    previousType?: LanguageServerType;
+    // Pylance and None serve every folder, so a later folder of the change must not stop the server that an earlier
+    // folder of the change started.
+    readonly started: Set<ILanguageServerExtensionManager>;
 }
 
 @injectable()
@@ -55,6 +74,9 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
     private workspaceLanguageServers: Map<string, ILanguageServerExtensionManager | undefined>;
 
     private readonly activeLanguageServers = new Map<ILanguageServerExtensionManager, LanguageServerLifetime>();
+
+    // Settles when every lifecycle transition queued so far has finished its turn. See runTransition.
+    private transitions: Promise<void> = Promise.resolve();
 
     private shutdown?: Promise<void>;
 
@@ -93,7 +115,10 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
 
     public async activate(resource?: Resource, startupStopWatch?: StopWatch): Promise<void> {
         this.register();
-        await this.startLanguageServer(this.languageServerType, resource, startupStopWatch);
+        // Use the type when this activation's turn comes, which includes any switch that was queued before it.
+        await this.runTransition(() =>
+            this.startAndGetLanguageServer(this.languageServerType, resource, startupStopWatch),
+        );
     }
 
     // ILanguageServerWatcher
@@ -102,7 +127,36 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
         resource?: Resource,
         startupStopWatch?: StopWatch,
     ): Promise<void> {
-        await this.startAndGetLanguageServer(languageServerType, resource, startupStopWatch);
+        await this.runTransition(() => this.startAndGetLanguageServer(languageServerType, resource, startupStopWatch));
+    }
+
+    /**
+     * Runs language server lifecycle transitions one at a time, in call order. These are activation, settings,
+     * extension and interpreter changes, workspace folder removal, restarts and the start fallback of get().
+     * Each transition reads the type, managers and interpreters when its turn comes, so it never acts on a decision
+     * that an earlier transition has made stale. A turn stops and disposes the old manager before it creates the
+     * new one, so the new manager registers Restart Language Server only after the old manager has released it.
+     *
+     * Starting the new server, or reporting that it is unavailable, continues after the turn. A start that never
+     * completes does not hold up later transitions or shutdown. If a later transition retires the manager, the
+     * manager is closed and disposes a client that finishes starting late instead of publishing it.
+     *
+     * Shutdown does not wait for the queue. Transitions that are queued or requested after it do nothing.
+     */
+    private async runTransition(
+        transition: () => Promise<LanguageServerActivation | undefined>,
+    ): Promise<ILanguageServerExtensionManager | undefined> {
+        if (this.shutdown) {
+            return undefined;
+        }
+        const turn = this.transitions.then(() => (this.shutdown ? undefined : transition()));
+        this.transitions = turn.then(
+            () => undefined,
+            () => undefined,
+        );
+        const activation = await turn;
+        await activation?.ready;
+        return activation?.languageServer;
     }
 
     public register(): void {
@@ -143,15 +197,14 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
         }
     }
 
+    /**
+     * Runs in a transition's turn (see runTransition). Returns once the manager exists and its start has begun.
+     */
     private async startAndGetLanguageServer(
         languageServerType: LanguageServerType,
         resource?: Resource,
         startupStopWatch?: StopWatch,
-    ): Promise<ILanguageServerExtensionManager | undefined> {
-        if (this.shutdown) {
-            return undefined;
-        }
-
+    ): Promise<LanguageServerActivation | undefined> {
         const lsResource = this.getWorkspaceUri(resource);
         const currentInterpreter = this.workspaceInterpreters.get(lsResource.fsPath);
         const interpreter = await this.interpreterService?.getActiveInterpreter(resource);
@@ -161,12 +214,8 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
 
         // Destroy the old language server if it's different.
         if (currentInterpreter && interpreter !== currentInterpreter) {
-            const joinedRetirement = this.isRetiring(lsResource);
             await this.stopLanguageServer(lsResource);
             if (this.shutdown) {
-                return undefined;
-            }
-            if (joinedRetirement && this.isLanguageServerTypeChanged(languageServerType, lsResource)) {
                 return undefined;
             }
         }
@@ -195,32 +244,22 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
         // We only need to instantiate the language server once, even in multiroot workspace scenarios,
         // so we only need one language server extension manager.
         const key = this.getWorkspaceKey(resource, serverType);
-        let languageServer = this.workspaceLanguageServers.get(key);
-        if (serverType === LanguageServerType.Node || serverType === LanguageServerType.None) {
-            if (languageServer) {
-                logStartup(serverType, lsResource);
-                return languageServer;
-            }
-        } else {
-            // A Jedi manager for this workspace folder may still be stopping.
-            // Let it finish so that it does not dispose the replacement's Restart Language Server command.
-            while (languageServer) {
-                const stopping = this.activeLanguageServers.get(languageServer)?.shutdown;
-                if (!stopping) {
-                    break;
-                }
-                await stopping.catch(() => undefined);
-                if (this.shutdown || this.isLanguageServerTypeChanged(languageServerType, lsResource)) {
-                    return undefined;
-                }
-                languageServer = this.workspaceLanguageServers.get(key);
+        const languageServer = this.workspaceLanguageServers.get(key);
+        if ((serverType === LanguageServerType.Node || serverType === LanguageServerType.None) && languageServer) {
+            logStartup(serverType, lsResource);
+            return { languageServer, ready: Promise.resolve() };
+        }
+        if (languageServer) {
+            // Replace this workspace folder's Jedi server instead of leaving it running without an owner.
+            await this.retireLanguageServer(languageServer);
+            if (this.shutdown) {
+                return undefined;
             }
         }
 
         // Instantiate the language server extension manager.
         const languageServerExtensionManager = this.createLanguageServer(serverType);
-        const lifetime: LanguageServerLifetime = { key };
-        this.activeLanguageServers.set(languageServerExtensionManager, lifetime);
+        this.activeLanguageServers.set(languageServerExtensionManager, { key });
         this.workspaceLanguageServers.set(key, languageServerExtensionManager);
 
         if (languageServerExtensionManager.canStartLanguageServer(interpreter)) {
@@ -231,38 +270,46 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
                     triggerTime: startupStopWatch.elapsedTime,
                 });
             }
-            await languageServerExtensionManager.startLanguageServer(lsResource, interpreter);
-
-            if (!this.shutdown && !lifetime.shutdown) {
-                logStartup(languageServerType, lsResource);
-                this.languageServerType = languageServerType;
-                this.workspaceInterpreters.set(lsResource.fsPath, interpreter);
-            }
-        } else {
-            await languageServerExtensionManager.languageServerNotAvailable();
+            // Publish the type and interpreter now, so that later transitions build on this one.
+            logStartup(languageServerType, lsResource);
+            this.languageServerType = languageServerType;
+            this.workspaceInterpreters.set(lsResource.fsPath, interpreter);
+            return {
+                languageServer: languageServerExtensionManager,
+                ready: languageServerExtensionManager.startLanguageServer(lsResource, interpreter),
+            };
         }
-
-        return this.shutdown || lifetime.shutdown ? undefined : languageServerExtensionManager;
+        return {
+            languageServer: languageServerExtensionManager,
+            ready: languageServerExtensionManager.languageServerNotAvailable(),
+        };
     }
 
     public async restartLanguageServers(): Promise<void> {
         this.workspaceLanguageServers.forEach(async (_, resourceString) => {
             sendTelemetryEvent(EventName.LANGUAGE_SERVER_RESTART, undefined, { reason: 'notebooksExperiment' });
             const resource = Uri.parse(resourceString);
-            await this.stopLanguageServer(resource);
-            await this.startLanguageServer(this.languageServerType, resource);
+            await this.runTransition(async () => {
+                await this.stopLanguageServer(resource);
+                return this.startAndGetLanguageServer(this.languageServerType, resource);
+            });
         });
     }
 
     public async get(resource?: Resource): Promise<ILanguageServerExtensionManager> {
-        if (this.shutdown) {
-            throw new CancellationError();
-        }
         const key = this.getWorkspaceKey(resource, this.languageServerType);
         let languageServerExtensionManager = this.workspaceLanguageServers.get(key);
 
         if (!languageServerExtensionManager) {
-            languageServerExtensionManager = await this.startAndGetLanguageServer(this.languageServerType, resource);
+            languageServerExtensionManager = await this.runTransition(async () => {
+                // An earlier transition may have created the manager while this one waited for its turn.
+                const languageServer = this.workspaceLanguageServers.get(
+                    this.getWorkspaceKey(resource, this.languageServerType),
+                );
+                return languageServer
+                    ? { languageServer, ready: Promise.resolve() }
+                    : this.startAndGetLanguageServer(this.languageServerType, resource);
+            });
         }
 
         if (!languageServerExtensionManager || this.shutdown) {
@@ -283,40 +330,25 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
     }
 
     /**
-     * Whether another caller, such as a refresh for a python.languageServer change, is already retiring
-     * the language server that stopLanguageServer(resource) would stop.
+     * Stops and disposes a manager. Shutdown, which does not wait for the transition queue, shares a retirement
+     * that a transition has already started.
      */
-    private isRetiring(resource: Resource): boolean {
-        const languageServer = this.workspaceLanguageServers.get(
-            this.getWorkspaceKey(resource, this.languageServerType),
-        );
-        return !!(languageServer && this.activeLanguageServers.get(languageServer)?.shutdown);
-    }
-
-    /**
-     * After joining another caller's retirement, the configured type may have changed. That caller starts the
-     * configured server, so a start of the outgoing type must not recreate it and take its commands.
-     */
-    private isLanguageServerTypeChanged(languageServerType: LanguageServerType, resource: Resource): boolean {
-        return this.configurationService.getSettings(resource).languageServer !== languageServerType;
-    }
-
     private async retireLanguageServer(languageServer: ILanguageServerExtensionManager): Promise<void> {
         const lifetime = this.activeLanguageServers.get(languageServer);
         if (!lifetime) {
             return;
         }
-        if (!lifetime.shutdown) {
-            lifetime.shutdown = this.stopAndDisposeLanguageServer(languageServer, lifetime);
+        if (!lifetime.retirement) {
+            lifetime.retirement = this.stopAndDisposeLanguageServer(languageServer, lifetime);
         }
-        await lifetime.shutdown;
+        await lifetime.retirement;
     }
 
     private async stopAndDisposeLanguageServer(
         languageServer: ILanguageServerExtensionManager,
         lifetime: LanguageServerLifetime,
     ): Promise<void> {
-        // Prevent reentrant acquisition or retirement before the shutdown promise is assigned.
+        // Prevent reentrant retirement before the retirement promise is assigned.
         await Promise.resolve();
         let stopped = false;
         try {
@@ -331,7 +363,7 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
                 languageServer.dispose();
             } else {
                 // Keep the live manager reachable so a later refresh or command can retry the stop.
-                lifetime.shutdown = undefined;
+                lifetime.retirement = undefined;
             }
         }
     }
@@ -391,18 +423,38 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
         return lsManager;
     }
 
-    private async refreshLanguageServer(resource?: Resource, forced?: boolean): Promise<void> {
-        if (this.shutdown) {
-            return;
-        }
+    private async refreshLanguageServer(
+        resource?: Resource,
+        forced?: boolean,
+        change?: LanguageServerSettingChange,
+    ): Promise<void> {
+        await this.runTransition(() => this.applyLanguageServerSetting(resource, forced, change));
+    }
 
+    // Runs in a transition's turn (see runTransition).
+    private async applyLanguageServerSetting(
+        resource?: Resource,
+        forced?: boolean,
+        change: LanguageServerSettingChange = { started: new Set() },
+    ): Promise<LanguageServerActivation | undefined> {
         const lsResource = this.getWorkspaceUri(resource);
         const languageServerType = this.configurationService.getSettings(lsResource).languageServer;
-
-        if (languageServerType !== this.languageServerType || forced) {
-            await this.stopLanguageServer(resource);
-            await this.startLanguageServer(languageServerType, lsResource);
+        if (change.previousType === undefined) {
+            change.previousType = this.languageServerType;
         }
+
+        if (languageServerType !== change.previousType || forced) {
+            const previous = this.workspaceLanguageServers.get(this.getWorkspaceKey(resource, change.previousType));
+            if (previous && !change.started.has(previous)) {
+                await this.retireLanguageServer(previous);
+            }
+            const activation = await this.startAndGetLanguageServer(languageServerType, lsResource);
+            if (activation) {
+                change.started.add(activation.languageServer);
+            }
+            return activation;
+        }
+        return undefined;
     }
 
     private getCurrentLanguageServerTypeIsDefault(): boolean {
@@ -412,24 +464,28 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
     // Watch for settings changes.
     private async onDidChangeConfiguration(event: ConfigurationChangeEvent): Promise<void> {
         const workspacesUris = this.workspaceService.workspaceFolders?.map((workspace) => workspace.uri) ?? [];
+        // The refreshes of the folders are queued back to back and share the type from before the change.
+        const change: LanguageServerSettingChange = { started: new Set() };
 
         workspacesUris.forEach(async (resource) => {
             if (event.affectsConfiguration(`python.languageServer`, resource)) {
-                await this.refreshLanguageServer(resource);
+                await this.refreshLanguageServer(resource, false, change);
             } else if (event.affectsConfiguration(`python.analysis.pylanceLspClientEnabled`, resource)) {
-                await this.refreshLanguageServer(resource, /* forced */ true);
+                await this.refreshLanguageServer(resource, /* forced */ true, change);
             }
         });
     }
 
     // Watch for interpreter changes.
     private async onDidChangeInterpreter(event: InterpreterConfigurationScope): Promise<void> {
-        if (this.languageServerType === LanguageServerType.Node) {
-            // Pylance client already handles interpreter changes, so restarting LS can be skipped.
-            return Promise.resolve();
-        }
-        // Reactivate the language server (if in a multiroot workspace scenario, pick the correct one).
-        return this.activate(event.uri);
+        await this.runTransition(async () => {
+            if (this.languageServerType === LanguageServerType.Node) {
+                // Pylance client already handles interpreter changes, so restarting LS can be skipped.
+                return undefined;
+            }
+            // Reactivate the language server (if in a multiroot workspace scenario, pick the correct one).
+            return this.startAndGetLanguageServer(this.languageServerType, event.uri);
+        });
     }
 
     // Watch for interpreter information changes.
@@ -461,22 +517,31 @@ export class LanguageServerWatcher implements IExtensionActivationService, ILang
 
     // Watch for extension changes.
     private async extensionsChangeHandler(): Promise<void> {
-        const languageServerType = this.configurationService.getSettings().languageServer;
+        await this.runTransition(async () => {
+            const languageServerType = this.configurationService.getSettings().languageServer;
 
-        if (languageServerType !== this.languageServerType) {
-            await this.refreshLanguageServer();
-        }
+            if (languageServerType !== this.languageServerType) {
+                return this.applyLanguageServerSetting();
+            }
+            return undefined;
+        });
     }
 
     // Watch for workspace folder changes.
     private async onDidChangeWorkspaceFolders(event: WorkspaceFoldersChangeEvent): Promise<void> {
-        // Since Jedi is the only language server type where we instantiate multiple language servers,
-        // Make sure to dispose of them only in that scenario.
-        if (event.removed.length && this.languageServerType === LanguageServerType.Jedi) {
-            for (const workspace of event.removed) {
-                await this.stopLanguageServer(workspace.uri);
-            }
+        if (!event.removed.length) {
+            return;
         }
+        await this.runTransition(async () => {
+            // Since Jedi is the only language server type where we instantiate multiple language servers,
+            // Make sure to dispose of them only in that scenario.
+            if (this.languageServerType === LanguageServerType.Jedi) {
+                for (const workspace of event.removed) {
+                    await this.stopLanguageServer(workspace.uri);
+                }
+            }
+            return undefined;
+        });
     }
 
     // Get the workspace Uri for the given resource, in order to query this.workspaceInterpreters and this.workspaceLanguageServers.

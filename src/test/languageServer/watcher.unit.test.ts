@@ -31,6 +31,7 @@ import {
     IExperimentService,
     IExtensions,
     IInterpreterPathService,
+    Resource,
 } from '../../client/common/types';
 import { createDeferred } from '../../client/common/utils/async';
 import { LanguageService } from '../../client/common/utils/localize';
@@ -48,28 +49,30 @@ import { EnvironmentType, PythonEnvironment } from '../../client/pythonEnvironme
 
 type Restartable = { restartLanguageServer(): Promise<void> };
 
-/**
- * Resolves after the watcher's next call to the given private method has run up to its first await.
- */
-function nextCall(watcher: LanguageServerWatcher, method: 'stopLanguageServer' | 'getWorkspaceKey'): Promise<void> {
-    const target = (watcher as unknown) as Record<string, (...args: unknown[]) => unknown>;
-    const original = target[method];
-    const called = createDeferred<void>();
-    target[method] = (...args: unknown[]) => {
-        delete target[method];
-        const result = original.apply(watcher, args);
-        called.resolve();
-        return result;
-    };
-    return called.promise;
-}
+// The private method that each lifecycle transition uses to create or reuse a language server.
+type StartAndGet = { startAndGetLanguageServer(...args: unknown[]): Promise<unknown> };
 
 suite('Language server watcher lifetime', () => {
     const sandbox = sinon.createSandbox();
 
+    // What the interpreter lookups after an interpreter change return. InterpreterService returns the last
+    // known interpreter when a lookup takes longer than 100 ms.
+    const lookupModels = {
+        previous: 'later lookups return the previous interpreter',
+        changed: 'later lookups return the changed interpreter',
+        new: 'each lookup returns a new interpreter',
+    };
+
     teardown(() => sandbox.restore());
 
-    function createWatcher(languageServer = LanguageServerType.None, pylance?: Partial<Extension<PylanceApi>>) {
+    function createWatcher(
+        languageServer = LanguageServerType.None,
+        pylance?: Partial<Extension<PylanceApi>>,
+        {
+            applicationShell = TypeMoq.Mock.ofType<IApplicationShell>().object,
+            multiRoot = false,
+        }: { applicationShell?: IApplicationShell; multiRoot?: boolean } = {},
+    ) {
         const disposables: IDisposable[] = [];
         const resource = Uri.file('/project');
         const otherResource = Uri.file('/other');
@@ -82,10 +85,12 @@ suite('Language server watcher lifetime', () => {
         };
         let interpreter = firstInterpreter;
         let interpreterNumber = 1;
-        let lookupInterpreter = async () => interpreter;
+        let lookupInterpreter = async (_resource?: Resource): Promise<PythonEnvironment> => interpreter;
         const subscription = () => ({ dispose: () => {} });
         const interpreterService = TypeMoq.Mock.ofType<IInterpreterService>();
-        interpreterService.setup((s) => s.getActiveInterpreter(TypeMoq.It.isAny())).returns(() => lookupInterpreter());
+        interpreterService
+            .setup((s) => s.getActiveInterpreter(TypeMoq.It.isAny()))
+            .returns((lookupResource: Resource) => lookupInterpreter(lookupResource));
         interpreterService
             .setup((s) => s.onDidChangeInterpreterInformation(TypeMoq.It.isAny(), TypeMoq.It.isAny()))
             .returns(subscription);
@@ -94,7 +99,7 @@ suite('Language server watcher lifetime', () => {
             { uri: resource, name: 'project', index: 0 },
             { uri: otherResource, name: 'other', index: 1 },
         ];
-        workspace.setup((w) => w.workspaceFolders).returns(() => workspaceFolders.slice(0, 1));
+        workspace.setup((w) => w.workspaceFolders).returns(() => workspaceFolders.slice(0, multiRoot ? 2 : 1));
         workspace.setup((w) => w.isTrusted).returns(() => true);
         workspace
             .setup((w) => w.getWorkspaceFolder(TypeMoq.It.isAny()))
@@ -150,9 +155,25 @@ suite('Language server watcher lifetime', () => {
             commands,
             TypeMoq.Mock.ofType<IFileSystem>().object,
             extensions.object,
-            TypeMoq.Mock.ofType<IApplicationShell>().object,
+            applicationShell,
             disposables,
         );
+        // VS Code notifies the watcher once, and the watcher refreshes every workspace folder without waiting.
+        // Resolves when all of those refreshes have completed.
+        function notifyConfigurationChange(changedSection: string): Promise<unknown> {
+            const refreshes = sandbox.spy(
+                (watcher as unknown) as { refreshLanguageServer(...args: unknown[]): Promise<void> },
+                'refreshLanguageServer',
+            );
+            try {
+                watcher['onDidChangeConfiguration'](({
+                    affectsConfiguration: (section: string) => section === changedSection,
+                } as unknown) as ConfigurationChangeEvent);
+            } finally {
+                refreshes.restore();
+            }
+            return Promise.all(refreshes.returnValues);
+        }
         return {
             watcher,
             disposables,
@@ -161,22 +182,22 @@ suite('Language server watcher lifetime', () => {
             changeInterpreter: () => {
                 interpreter = { ...firstInterpreter, path: `/python/${++interpreterNumber}` };
             },
-            // A different interpreter object for the next lookup only. Later lookups return the cached object,
-            // as InterpreterService does for the refresh in the same settings edit.
-            changeInterpreterOnce: (ready?: Promise<unknown>) => {
-                const cached = interpreter;
+            // The next lookup returns a changed interpreter. See lookupModels for the later lookups.
+            changeInterpreterForActivation: (laterLookups: keyof typeof lookupModels) => {
+                const previous = interpreter;
                 const changed = { ...firstInterpreter, path: `/python/${++interpreterNumber}` };
-                let pending = true;
+                let lookups = 0;
                 lookupInterpreter = async () => {
-                    if (!pending) {
-                        return cached;
+                    lookups += 1;
+                    if (lookups === 1 || laterLookups === 'changed') {
+                        return changed;
                     }
-                    pending = false;
-                    await ready;
-                    return changed;
+                    return laterLookups === 'previous'
+                        ? previous
+                        : { ...firstInterpreter, path: `/python/${++interpreterNumber}` };
                 };
             },
-            setInterpreterLookup: (lookup: () => Promise<PythonEnvironment>) => {
+            setInterpreterLookup: (lookup: (resource?: Resource) => Promise<PythonEnvironment>) => {
                 lookupInterpreter = lookup;
             },
             setLanguageServer: (type: LanguageServerType) => {
@@ -187,6 +208,20 @@ suite('Language server watcher lifetime', () => {
                 languageServer = type;
                 return watcher['refreshLanguageServer'](resource);
             },
+            removeFolder: (uri: Uri): Promise<void> =>
+                watcher['onDidChangeWorkspaceFolders'](({
+                    added: [],
+                    removed: workspaceFolders.filter((folder) => folder.uri.fsPath === uri.fsPath),
+                } as unknown) as WorkspaceFoldersChangeEvent),
+            // A python.languageServer change. See notifyConfigurationChange.
+            changeLanguageServerSetting: (type: LanguageServerType): Promise<unknown> => {
+                languageServer = type;
+                return notifyConfigurationChange('python.languageServer');
+            },
+            // A python.analysis.pylanceLspClientEnabled change, which restarts the language server.
+            changePylanceLspClientSetting: (): Promise<unknown> =>
+                notifyConfigurationChange('python.analysis.pylanceLspClientEnabled'),
+            hasRestart: () => registeredCommands.has(Commands.RestartLS),
             restart: () => {
                 const run = registeredCommands.get(Commands.RestartLS);
                 assert.ok(run);
@@ -239,7 +274,46 @@ suite('Language server watcher lifetime', () => {
                 clients.push(client);
                 return (client as unknown) as LanguageClient;
             });
-        return { clients, factory, firstStopEntered, releaseFirstStop };
+        // Clients that started and were neither stopped nor disposed.
+        const live = () =>
+            clients.filter((client) => client.start.called && !client.stop.called && !client.dispose.called);
+        return { clients, factory, firstStopEntered, releaseFirstStop, live };
+    }
+
+    function assertActiveServer(
+        watcher: LanguageServerWatcher,
+        activeServer: ILanguageServerExtensionManager,
+        type: LanguageServerType,
+        keys: string[],
+    ) {
+        assert.strictEqual(watcher.languageServerType, type);
+        assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [activeServer]);
+        assert.deepStrictEqual([...watcher['workspaceLanguageServers'].keys()], keys);
+    }
+
+    function serverManager(languageServer: ILanguageServerExtensionManager): unknown {
+        return ((languageServer as unknown) as { serverManager: unknown }).serverManager;
+    }
+
+    /**
+     * Runs the registered Restart Language Server command and returns the server manager that it restarts.
+     */
+    function restartCommandOwner(restart: () => void): unknown {
+        const jediRestart = sandbox
+            .stub((JediLanguageServerManager.prototype as unknown) as Restartable, 'restartLanguageServer')
+            .resolves();
+        const nodeRestart = sandbox
+            .stub((NodeLanguageServerManager.prototype as unknown) as Restartable, 'restartLanguageServer')
+            .resolves();
+        try {
+            restart();
+        } finally {
+            jediRestart.restore();
+            nodeRestart.restore();
+        }
+        const calls = [...jediRestart.getCalls(), ...nodeRestart.getCalls()];
+        assert.strictEqual(calls.length, 1);
+        return calls[0].thisValue;
     }
 
     test('Replacing a language server does not grow the session disposal registry', async () => {
@@ -325,12 +399,17 @@ suite('Language server watcher lifetime', () => {
     test('Shutdown prevents a pending interpreter lookup and later activation from starting a server', async () => {
         const { watcher, disposables, resource, setInterpreterLookup } = createWatcher();
         const interpreter = createDeferred<PythonEnvironment>();
-        const lookup = sandbox.stub().returns(interpreter.promise);
+        const lookupCalled = createDeferred();
+        const lookup = sandbox.stub().callsFake(() => {
+            lookupCalled.resolve();
+            return interpreter.promise;
+        });
         const start = sandbox.spy(NoneLSExtensionManager.prototype, 'startLanguageServer');
         setInterpreterLookup(lookup);
 
         const starting = watcher.startLanguageServer(LanguageServerType.None, resource);
-        assert.ok(lookup.calledOnce);
+        await Promise.race([lookupCalled.promise, starting]);
+        assert.ok(lookupCalled.completed);
         await Promise.all(disposables.map((disposable) => disposable.dispose()));
         disposables.length = 0;
         interpreter.resolve({
@@ -368,6 +447,7 @@ suite('Language server watcher lifetime', () => {
             assert.strictEqual(firstShutdown, secondShutdown);
             assert.ok(stop.calledOnce);
             assert.ok(dispose.notCalled);
+            // Does not wait for the refresh, whose stop has not finished.
             await assert.rejects(watcher.get(resource), CancellationError);
             finishStop.resolve();
 
@@ -379,6 +459,80 @@ suite('Language server watcher lifetime', () => {
         } finally {
             finishStop.resolve();
             await refreshing;
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
+
+    test('Shutdown during an interpreter change stop does not start a replacement', async () => {
+        const { watcher, disposables, resource, changeInterpreter } = createWatcher();
+        const enteredStop = createDeferred();
+        const finishStop = createDeferred();
+        const stop = sandbox.stub(NoneLSExtensionManager.prototype, 'stopLanguageServer').resolves();
+        stop.onFirstCall().callsFake(async () => {
+            enteredStop.resolve();
+            await finishStop.promise;
+        });
+        const start = sandbox.spy(NoneLSExtensionManager.prototype, 'startLanguageServer');
+        try {
+            await watcher.activate(resource);
+            changeInterpreter();
+            const activating = watcher.activate(resource);
+            await Promise.race([enteredStop.promise, activating]);
+            assert.ok(enteredStop.completed);
+
+            const shuttingDown = Promise.all(disposables.map((disposable) => disposable.dispose()));
+            finishStop.resolve();
+            await Promise.all([activating, shuttingDown]);
+
+            sinon.assert.calledOnce(start);
+            sinon.assert.calledOnce(stop);
+            assert.strictEqual(watcher['activeLanguageServers'].size, 0);
+            assert.strictEqual(watcher['workspaceLanguageServers'].size, 0);
+        } finally {
+            finishStop.resolve();
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
+
+    test('Shutdown stops other servers at once and cancels an activation queued behind a pending stop', async () => {
+        const jedi = createJediClients();
+        const { watcher, disposables, resource, otherResource, removeFolder, setInterpreterLookup } = createWatcher(
+            LanguageServerType.Jedi,
+        );
+        try {
+            await watcher.activate(resource);
+            const projectServer = await watcher.get(resource);
+            await watcher.activate(otherResource);
+            const otherLifetime = watcher['activeLanguageServers'].get(await watcher.get(otherResource));
+            const removing = removeFolder(resource);
+            await Promise.race([jedi.firstStopEntered.promise, removing]);
+            assert.ok(jedi.firstStopEntered.completed);
+
+            // Queued behind the removal, whose stop has not finished.
+            const lookup = sandbox.stub().rejects(new Error('Unexpected interpreter lookup'));
+            setInterpreterLookup(lookup);
+            const activating = watcher.activate(resource);
+            let shutDown = false;
+            const shuttingDown = Promise.all(disposables.map((disposable) => disposable.dispose())).then(() => {
+                shutDown = true;
+            });
+            // Shutdown does not wait for the queue. It stops the other folder's server right away.
+            assert.ok(otherLifetime?.retirement);
+            await otherLifetime.retirement;
+            sinon.assert.calledOnce(jedi.clients[1].stop);
+            assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [projectServer]);
+            assert.strictEqual(shutDown, false);
+
+            jedi.releaseFirstStop.resolve();
+            await Promise.all([removing, activating, shuttingDown]);
+            // The queued activation did nothing, not even an interpreter lookup.
+            sinon.assert.notCalled(lookup);
+            sinon.assert.calledTwice(jedi.factory);
+            assert.deepStrictEqual(jedi.live(), []);
+            assert.strictEqual(watcher['activeLanguageServers'].size, 0);
+            assert.strictEqual(watcher['workspaceLanguageServers'].size, 0);
+        } finally {
+            jedi.releaseFirstStop.resolve();
             await Promise.all(disposables.map((disposable) => disposable.dispose()));
         }
     });
@@ -472,6 +626,85 @@ suite('Language server watcher lifetime', () => {
         });
     }
 
+    for (const switchFirst of [true, false]) {
+        const heldUp = switchFirst ? 'a later switch or shutdown' : 'shutdown';
+        test(`A Pylance start that never completes does not hold up ${heldUp}`, async () => {
+            const startEntered = createDeferred();
+            const finishStart = createDeferred();
+            const companion = createCompanion();
+            companion.start.callsFake(async () => {
+                startEntered.resolve();
+                await finishStart.promise;
+            });
+            const { watcher, disposables, resource, changeLanguageServer, hasRestart } = createWatcher(
+                LanguageServerType.Node,
+                companionExtension(companion),
+            );
+            const activating = watcher.activate(resource);
+            try {
+                await Promise.race([startEntered.promise, activating]);
+                assert.ok(startEntered.completed);
+                const pylanceServer = await watcher.get(resource);
+
+                if (switchFirst) {
+                    await changeLanguageServer(LanguageServerType.None);
+                    const activeServer = await watcher.get(resource);
+                    assert.ok(activeServer instanceof NoneLSExtensionManager);
+                    assertActiveServer(watcher, activeServer, LanguageServerType.None, ['None']);
+                    assert.strictEqual(watcher['activeLanguageServers'].has(pylanceServer), false);
+                    sinon.assert.calledOnce(companion.stop);
+                    assert.ok(!hasRestart());
+                }
+
+                await Promise.all(disposables.map((disposable) => disposable.dispose()));
+                assert.strictEqual(watcher['activeLanguageServers'].size, 0);
+                sinon.assert.calledOnce(companion.stop);
+                assert.ok(!hasRestart());
+                assert.strictEqual(finishStart.completed, false);
+            } finally {
+                finishStart.resolve();
+                await Promise.all([activating, ...disposables.map((disposable) => disposable.dispose())]);
+            }
+        });
+    }
+
+    test('A Pylance install prompt that is never answered does not hold up a later switch', async () => {
+        const prompted = createDeferred();
+        const answer = createDeferred<string | undefined>();
+        const applicationShell = ({
+            showWarningMessage: () => {
+                prompted.resolve();
+                return answer.promise;
+            },
+        } as unknown) as IApplicationShell;
+        const jedi = createJediClients();
+        jedi.releaseFirstStop.resolve();
+        // Pylance is not installed.
+        const { watcher, disposables, resource, changeLanguageServer } = createWatcher(
+            LanguageServerType.Jedi,
+            undefined,
+            { applicationShell },
+        );
+        try {
+            await watcher.activate(resource);
+            const switchingToPylance = changeLanguageServer(LanguageServerType.Node);
+            await Promise.race([prompted.promise, switchingToPylance]);
+            assert.ok(prompted.completed);
+
+            await changeLanguageServer(LanguageServerType.None);
+            assert.strictEqual(watcher.languageServerType, LanguageServerType.None);
+            assert.ok((await watcher.get(resource)) instanceof NoneLSExtensionManager);
+            assert.strictEqual(answer.completed, false);
+            assert.deepStrictEqual(jedi.live(), []);
+
+            answer.resolve(undefined);
+            await switchingToPylance;
+        } finally {
+            answer.resolve(undefined);
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
+
     test('Retiring a manager prevents a pending Restart Language Server command from reviving it', async () => {
         const stopping = createDeferred();
         const release = createDeferred();
@@ -543,121 +776,134 @@ suite('Language server watcher lifetime', () => {
         assert.strictEqual(watcher['activeLanguageServers'].size, 0);
     });
 
-    for (const target of [LanguageServerType.None, LanguageServerType.Jedi]) {
-        test(`Activating another folder while Pylance retires for a switch to ${target} keeps the retiring manager`, async () => {
-            const stopping = createDeferred();
-            const release = createDeferred();
-            const companion = createCompanion();
-            companion.stop.callsFake(async () => {
-                stopping.resolve();
-                await release.promise;
-            });
-            const jediClient = createNativeClient();
-            const jediFactory = sandbox
-                .stub(JediLanguageClientFactory.prototype, 'createLanguageClient')
-                .resolves((jediClient as unknown) as LanguageClient);
-            const { watcher, disposables, resource, otherResource, changeLanguageServer } = createWatcher(
+    test('Shutdown releases a manager whose stop fails', async () => {
+        const companion = createCompanion();
+        companion.stop.rejects(new Error('Companion stop failed'));
+        const { watcher, disposables, resource, hasRestart } = createWatcher(
+            LanguageServerType.Node,
+            companionExtension(companion),
+        );
+        await watcher.activate(resource);
+        assert.ok(hasRestart());
+
+        await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        sinon.assert.calledOnce(companion.stop);
+        assert.strictEqual(watcher['activeLanguageServers'].size, 0);
+        assert.ok(!hasRestart());
+    });
+
+    // The tests below run lifecycle transitions against the real managers and proxies with a command registry that
+    // rejects duplicate ids, so a stale Jedi or Pylance manager shows up as "command already exists".
+
+    test('Lifecycle transitions run one at a time in call order', async () => {
+        const companion = createCompanion();
+        const jedi = createJediClients();
+        const {
+            watcher,
+            disposables,
+            resource,
+            otherResource,
+            setLanguageServer,
+            removeFolder,
+            hasRestart,
+        } = createWatcher(LanguageServerType.Jedi, companionExtension(companion));
+        const created = sandbox.spy(
+            (watcher as unknown) as { createLanguageServer(type: LanguageServerType): unknown },
+            'createLanguageServer',
+        );
+        const createdTypes = () => created.getCalls().map((call) => call.args[0]);
+        try {
+            await watcher.activate(resource);
+            setLanguageServer(LanguageServerType.Node);
+            const switchingToPylance = watcher['refreshLanguageServer'](resource);
+            await Promise.race([jedi.firstStopEntered.promise, switchingToPylance]);
+            assert.ok(jedi.firstStopEntered.completed);
+
+            // Queued while the switch to Pylance stops Jedi.
+            const activatingOther = watcher.activate(otherResource);
+            setLanguageServer(LanguageServerType.None);
+            const switchingToNone = watcher['refreshLanguageServer'](resource);
+            const removing = removeFolder(resource);
+            assert.deepStrictEqual(createdTypes(), [LanguageServerType.Jedi]);
+            jedi.releaseFirstStop.resolve();
+            await Promise.all([switchingToPylance, activatingOther, switchingToNone, removing]);
+
+            // The other folder used the Pylance manager of the switch before it, and the switch to None replaced it.
+            // The folder removal left the None manager alone.
+            assert.deepStrictEqual(createdTypes(), [
+                LanguageServerType.Jedi,
                 LanguageServerType.Node,
-                companionExtension(companion),
-            );
-            try {
-                await watcher.activate(resource);
-                const pylanceServer = await watcher.get(resource);
-                const switching = changeLanguageServer(target);
-                await Promise.race([stopping.promise, switching]);
-                assert.ok(stopping.completed);
-
-                // Opening a file from a folder that has not been activated yet still uses the published type.
-                // It reuses the retiring manager instead of waiting for its stop.
-                await watcher.activate(otherResource);
-                assert.ok(watcher['activeLanguageServers'].get(pylanceServer)?.shutdown);
-                release.resolve();
-                await switching;
-
-                sinon.assert.calledOnce(companion.start);
-                sinon.assert.calledOnce(companion.stop);
-                assert.strictEqual(watcher.languageServerType, target);
-                const activeServer = await watcher.get(resource);
-                assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [activeServer]);
-                if (target === LanguageServerType.Jedi) {
-                    assert.ok(activeServer instanceof JediLSExtensionManager);
-                    assert.deepStrictEqual([...watcher['workspaceLanguageServers'].keys()], [resource.fsPath]);
-                    sinon.assert.calledOnce(jediFactory);
-                    sinon.assert.calledOnce(jediClient.start);
-                } else {
-                    assert.ok(activeServer instanceof NoneLSExtensionManager);
-                    assert.deepStrictEqual([...watcher['workspaceLanguageServers'].keys()], ['None']);
-                    sinon.assert.notCalled(jediFactory);
-                }
-            } finally {
-                release.resolve();
-                await Promise.all(disposables.map((disposable) => disposable.dispose()));
-            }
-            sinon.assert.calledOnce(companion.stop);
-        });
-    }
-
-    function assertActiveServer(
-        watcher: LanguageServerWatcher,
-        activeServer: ILanguageServerExtensionManager,
-        type: LanguageServerType,
-        keys: string[],
-    ) {
-        assert.strictEqual(watcher.languageServerType, type);
-        assert.deepStrictEqual([...watcher['activeLanguageServers'].keys()], [activeServer]);
-        assert.deepStrictEqual([...watcher['workspaceLanguageServers'].keys()], keys);
-    }
+                LanguageServerType.None,
+            ]);
+            const activeServer = created.lastCall.returnValue as ILanguageServerExtensionManager;
+            assert.ok(activeServer instanceof NoneLSExtensionManager);
+            assertActiveServer(watcher, activeServer, LanguageServerType.None, ['None']);
+            assert.strictEqual(await watcher.get(resource), activeServer);
+            assert.strictEqual(companion.start.callCount, companion.stop.callCount);
+            assert.deepStrictEqual(jedi.live(), []);
+            assert.ok(!hasRestart());
+        } finally {
+            jedi.releaseFirstStop.resolve();
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
 
     for (const target of [LanguageServerType.Node, LanguageServerType.None]) {
-        test(`An interpreter change activation that joins a switch from Jedi to ${target} does not recreate Jedi`, async () => {
-            const companion = createCompanion();
-            const jedi = createJediClients();
-            const lookupReady = createDeferred();
-            const { watcher, disposables, resource, changeInterpreterOnce, setLanguageServer } = createWatcher(
-                LanguageServerType.Jedi,
-                companionExtension(companion),
-            );
-            try {
-                await watcher.activate(resource);
-                const jediServer = await watcher.get(resource);
+        for (const laterLookups of ['previous', 'changed', 'new'] as const) {
+            test(`A switch from Jedi to ${target} that is queued behind an interpreter change activation ends on ${target} (${lookupModels[laterLookups]})`, async () => {
+                const companion = createCompanion();
+                const jedi = createJediClients();
+                const {
+                    watcher,
+                    disposables,
+                    resource,
+                    changeInterpreterForActivation,
+                    setLanguageServer,
+                    hasRestart,
+                    restart,
+                } = createWatcher(LanguageServerType.Jedi, companionExtension(companion));
+                try {
+                    await watcher.activate(resource);
+                    const jediServer = await watcher.get(resource);
 
-                // One settings edit changes python.defaultInterpreterPath and python.languageServer.
-                // The interpreter path listener runs first and activates with the published Jedi type.
-                changeInterpreterOnce(lookupReady.promise);
-                const activating = watcher.activate(undefined);
-                setLanguageServer(target);
-                const refreshing = watcher['refreshLanguageServer'](resource);
-                await Promise.race([jedi.firstStopEntered.promise, refreshing]);
-                assert.ok(jedi.firstStopEntered.completed);
-                const joined = nextCall(watcher, 'stopLanguageServer');
-                lookupReady.resolve();
-                await joined;
-                jedi.releaseFirstStop.resolve();
-                await Promise.all([refreshing, activating]);
+                    // A python.defaultInterpreterPath change activates with the published Jedi type, and the
+                    // activation's interpreter change stop starts retiring Jedi.
+                    changeInterpreterForActivation(laterLookups);
+                    const activating = watcher.activate(undefined);
+                    await Promise.race([jedi.firstStopEntered.promise, activating]);
+                    assert.ok(jedi.firstStopEntered.completed);
 
-                const activeServer = await watcher.get(resource);
-                assert.strictEqual(watcher['activeLanguageServers'].has(jediServer), false);
-                sinon.assert.calledOnce(jedi.factory);
-                if (target === LanguageServerType.Node) {
-                    assert.ok(activeServer instanceof PylanceLSExtensionManager);
-                    assertActiveServer(watcher, activeServer, target, ['Pylance']);
-                    sinon.assert.calledOnce(companion.start);
-                } else {
-                    assert.ok(activeServer instanceof NoneLSExtensionManager);
-                    assertActiveServer(watcher, activeServer, target, ['None']);
-                    sinon.assert.notCalled(companion.start);
+                    // A separate settings change switches python.languageServer while that stop is pending.
+                    setLanguageServer(target);
+                    const switching = watcher['refreshLanguageServer'](resource);
+                    jedi.releaseFirstStop.resolve();
+                    await Promise.all([activating, switching]);
+
+                    const activeServer = await watcher.get(resource);
+                    assert.strictEqual(watcher['activeLanguageServers'].has(jediServer), false);
+                    assert.deepStrictEqual(jedi.live(), []);
+                    if (target === LanguageServerType.Node) {
+                        assert.ok(activeServer instanceof PylanceLSExtensionManager);
+                        assertActiveServer(watcher, activeServer, target, ['Pylance']);
+                        sinon.assert.calledOnce(companion.start);
+                        assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
+                    } else {
+                        assert.ok(activeServer instanceof NoneLSExtensionManager);
+                        assertActiveServer(watcher, activeServer, target, ['None']);
+                        sinon.assert.notCalled(companion.start);
+                        assert.ok(!hasRestart());
+                    }
+                } finally {
+                    jedi.releaseFirstStop.resolve();
+                    await Promise.all(disposables.map((disposable) => disposable.dispose()));
                 }
-            } finally {
-                lookupReady.resolve();
-                jedi.releaseFirstStop.resolve();
-                await Promise.all(disposables.map((disposable) => disposable.dispose()));
-            }
-        });
+            });
+        }
 
-        test(`An activation waiting for Jedi to retire for a switch to ${target} does not recreate Jedi`, async () => {
+        test(`An activation queued behind a switch from Jedi to ${target} does not recreate Jedi`, async () => {
             const companion = createCompanion();
             const jedi = createJediClients();
-            const { watcher, disposables, resource, changeLanguageServer } = createWatcher(
+            const { watcher, disposables, resource, changeLanguageServer, hasRestart, restart } = createWatcher(
                 LanguageServerType.Jedi,
                 companionExtension(companion),
             );
@@ -667,23 +913,24 @@ suite('Language server watcher lifetime', () => {
                 await Promise.race([jedi.firstStopEntered.promise, switching]);
                 assert.ok(jedi.firstStopEntered.completed);
 
-                // The same folder activates with the published Jedi type and the same interpreter.
-                const waiting = nextCall(watcher, 'getWorkspaceKey');
-                const activating = watcher.activate(resource);
-                await waiting;
+                // An interpreter path change activates the folder while Jedi stops.
+                const activating = watcher.activate(undefined);
                 jedi.releaseFirstStop.resolve();
                 await Promise.all([switching, activating]);
 
                 const activeServer = await watcher.get(resource);
                 sinon.assert.calledOnce(jedi.factory);
+                assert.deepStrictEqual(jedi.live(), []);
                 if (target === LanguageServerType.Node) {
                     assert.ok(activeServer instanceof PylanceLSExtensionManager);
                     assertActiveServer(watcher, activeServer, target, ['Pylance']);
                     sinon.assert.calledOnce(companion.start);
+                    assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
                 } else {
                     assert.ok(activeServer instanceof NoneLSExtensionManager);
                     assertActiveServer(watcher, activeServer, target, ['None']);
                     sinon.assert.notCalled(companion.start);
+                    assert.ok(!hasRestart());
                 }
             } finally {
                 jedi.releaseFirstStop.resolve();
@@ -692,8 +939,116 @@ suite('Language server watcher lifetime', () => {
         });
     }
 
+    for (const laterLookups of ['previous', 'changed', 'new'] as const) {
+        test(`A switch from Pylance to Jedi that is queued behind an interpreter information activation ends on Jedi (${lookupModels[laterLookups]})`, async () => {
+            const stopping = createDeferred();
+            const release = createDeferred();
+            const companion = createCompanion();
+            companion.stop.onFirstCall().callsFake(async () => {
+                stopping.resolve();
+                await release.promise;
+            });
+            const jedi = createJediClients();
+            jedi.releaseFirstStop.resolve();
+            const {
+                watcher,
+                disposables,
+                resource,
+                changeInterpreterForActivation,
+                setLanguageServer,
+                restart,
+            } = createWatcher(LanguageServerType.Node, companionExtension(companion));
+            try {
+                await watcher.activate(resource);
+                const pylanceServer = await watcher.get(resource);
+
+                // onDidChangeInterpreterInformation activates with the published Pylance type, and the
+                // activation's interpreter change stop starts retiring Pylance.
+                changeInterpreterForActivation(laterLookups);
+                const activating = watcher.activate(resource);
+                await Promise.race([stopping.promise, activating]);
+                assert.ok(stopping.completed);
+
+                setLanguageServer(LanguageServerType.Jedi);
+                const switching = watcher['refreshLanguageServer'](resource);
+                release.resolve();
+                await Promise.all([activating, switching]);
+
+                const activeServer = await watcher.get(resource);
+                assert.ok(activeServer instanceof JediLSExtensionManager);
+                assertActiveServer(watcher, activeServer, LanguageServerType.Jedi, [resource.fsPath]);
+                assert.strictEqual(watcher['activeLanguageServers'].has(pylanceServer), false);
+                // A Pylance client that the activation started has been stopped again.
+                assert.strictEqual(companion.start.callCount, companion.stop.callCount);
+                assert.strictEqual(jedi.live().length, 1);
+                assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
+            } finally {
+                release.resolve();
+                await Promise.all(disposables.map((disposable) => disposable.dispose()));
+            }
+        });
+    }
+
+    test('Interpreter change activations queued for a Jedi folder leave one Jedi server', async () => {
+        const jedi = createJediClients();
+        const { watcher, disposables, resource, changeInterpreterForActivation, restart } = createWatcher(
+            LanguageServerType.Jedi,
+        );
+        try {
+            await watcher.activate(resource);
+            changeInterpreterForActivation('new');
+            const first = watcher.activate(resource);
+            await Promise.race([jedi.firstStopEntered.promise, first]);
+            assert.ok(jedi.firstStopEntered.completed);
+
+            const second = watcher.activate(resource);
+            jedi.releaseFirstStop.resolve();
+            await Promise.all([first, second]);
+
+            const activeServer = await watcher.get(resource);
+            assertActiveServer(watcher, activeServer, LanguageServerType.Jedi, [resource.fsPath]);
+            assert.deepStrictEqual(jedi.live(), [jedi.clients[jedi.clients.length - 1]]);
+            assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
+        } finally {
+            jedi.releaseFirstStop.resolve();
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+        assert.deepStrictEqual(jedi.live(), []);
+    });
+
+    test('An interpreter path change queued behind a switch from Jedi to Pylance is left to Pylance', async () => {
+        const companion = createCompanion();
+        const jedi = createJediClients();
+        const { watcher, disposables, resource, changeInterpreter, changeLanguageServer } = createWatcher(
+            LanguageServerType.Jedi,
+            companionExtension(companion),
+        );
+        try {
+            await watcher.activate(resource);
+            const switching = changeLanguageServer(LanguageServerType.Node);
+            await Promise.race([jedi.firstStopEntered.promise, switching]);
+            assert.ok(jedi.firstStopEntered.completed);
+
+            // The interpreter path listener fires while Jedi is still the published type.
+            changeInterpreter();
+            const reactivating = watcher['onDidChangeInterpreter']({ uri: resource, configTarget: 1 });
+            jedi.releaseFirstStop.resolve();
+            await Promise.all([switching, reactivating]);
+
+            const activeServer = await watcher.get(resource);
+            assert.ok(activeServer instanceof PylanceLSExtensionManager);
+            assertActiveServer(watcher, activeServer, LanguageServerType.Node, ['Pylance']);
+            sinon.assert.calledOnce(companion.start);
+            sinon.assert.notCalled(companion.stop);
+            sinon.assert.calledOnce(jedi.factory);
+        } finally {
+            jedi.releaseFirstStop.resolve();
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
+
     for (const target of [LanguageServerType.Jedi, LanguageServerType.None]) {
-        test(`An interpreter information activation that joins a switch from Pylance to ${target} does not recreate Pylance`, async () => {
+        test(`Activating another folder during a switch from Pylance to ${target} waits for the switch`, async () => {
             const stopping = createDeferred();
             const release = createDeferred();
             const companion = createCompanion();
@@ -703,7 +1058,69 @@ suite('Language server watcher lifetime', () => {
             });
             const jedi = createJediClients();
             jedi.releaseFirstStop.resolve();
-            const { watcher, disposables, resource, changeInterpreterOnce, changeLanguageServer } = createWatcher(
+            const {
+                watcher,
+                disposables,
+                resource,
+                otherResource,
+                changeLanguageServer,
+                hasRestart,
+                restart,
+            } = createWatcher(LanguageServerType.Node, companionExtension(companion));
+            try {
+                await watcher.activate(resource);
+                const pylanceServer = await watcher.get(resource);
+                const switching = changeLanguageServer(target);
+                await Promise.race([stopping.promise, switching]);
+                assert.ok(stopping.completed);
+
+                // Opening a file from a folder that has not been activated yet.
+                const activating = watcher.activate(otherResource);
+                release.resolve();
+                await Promise.all([switching, activating]);
+
+                sinon.assert.calledOnce(companion.start);
+                sinon.assert.calledOnce(companion.stop);
+                assert.strictEqual(watcher.languageServerType, target);
+                assert.strictEqual(watcher['activeLanguageServers'].has(pylanceServer), false);
+                if (target === LanguageServerType.Jedi) {
+                    // Each folder gets its own Jedi server.
+                    assert.deepStrictEqual(
+                        [...watcher['workspaceLanguageServers'].keys()],
+                        [resource.fsPath, otherResource.fsPath],
+                    );
+                    const servers = [...watcher['activeLanguageServers'].keys()];
+                    assert.strictEqual(servers.length, 2);
+                    assert.ok(servers.every((server) => server instanceof JediLSExtensionManager));
+                    assert.strictEqual(await watcher.get(otherResource), servers[1]);
+                    sinon.assert.calledTwice(jedi.factory);
+                    assert.strictEqual(jedi.live().length, 2);
+                    assert.strictEqual(restartCommandOwner(restart), serverManager(servers[1]));
+                } else {
+                    const activeServer = await watcher.get(resource);
+                    assert.ok(activeServer instanceof NoneLSExtensionManager);
+                    assertActiveServer(watcher, activeServer, target, ['None']);
+                    sinon.assert.notCalled(jedi.factory);
+                    assert.ok(!hasRestart());
+                }
+            } finally {
+                release.resolve();
+                await Promise.all(disposables.map((disposable) => disposable.dispose()));
+            }
+            sinon.assert.calledOnce(companion.stop);
+        });
+
+        test(`An interpreter information activation queued behind a switch from Pylance to ${target} does not recreate Pylance`, async () => {
+            const stopping = createDeferred();
+            const release = createDeferred();
+            const companion = createCompanion();
+            companion.stop.callsFake(async () => {
+                stopping.resolve();
+                await release.promise;
+            });
+            const jedi = createJediClients();
+            jedi.releaseFirstStop.resolve();
+            const { watcher, disposables, resource, changeLanguageServer, hasRestart, restart } = createWatcher(
                 LanguageServerType.Node,
                 companionExtension(companion),
             );
@@ -714,12 +1131,8 @@ suite('Language server watcher lifetime', () => {
                 await Promise.race([stopping.promise, switching]);
                 assert.ok(stopping.completed);
 
-                // onDidChangeInterpreterInformation re-activates the folder with the published Pylance type,
-                // and only this lookup sees a new interpreter object.
-                changeInterpreterOnce();
-                const joined = nextCall(watcher, 'stopLanguageServer');
+                // onDidChangeInterpreterInformation activates the folder while Pylance stops.
                 const activating = watcher.activate(resource);
-                await joined;
                 release.resolve();
                 await Promise.all([switching, activating]);
 
@@ -728,14 +1141,16 @@ suite('Language server watcher lifetime', () => {
                 sinon.assert.calledOnce(companion.start);
                 sinon.assert.calledOnce(companion.stop);
                 if (target === LanguageServerType.Jedi) {
+                    // The activation replaces the folder's Jedi server instead of adding a second one.
                     assert.ok(activeServer instanceof JediLSExtensionManager);
                     assertActiveServer(watcher, activeServer, target, [resource.fsPath]);
-                    sinon.assert.calledOnce(jedi.factory);
-                    sinon.assert.calledOnce(jedi.clients[0].start);
+                    assert.strictEqual(jedi.live().length, 1);
+                    assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
                 } else {
                     assert.ok(activeServer instanceof NoneLSExtensionManager);
                     assertActiveServer(watcher, activeServer, target, ['None']);
                     sinon.assert.notCalled(jedi.factory);
+                    assert.ok(!hasRestart());
                 }
             } finally {
                 release.resolve();
@@ -745,63 +1160,309 @@ suite('Language server watcher lifetime', () => {
         });
     }
 
-    test('Shutdown during an interpreter change stop does not start a replacement', async () => {
-        const { watcher, disposables, resource, changeInterpreter } = createWatcher();
-        const enteredStop = createDeferred();
-        const finishStop = createDeferred();
-        const stop = sandbox.stub(NoneLSExtensionManager.prototype, 'stopLanguageServer').resolves();
-        stop.onFirstCall().callsFake(async () => {
-            enteredStop.resolve();
-            await finishStop.promise;
+    for (const target of [LanguageServerType.Node, LanguageServerType.None]) {
+        test(`Switching a multi-root workspace from Jedi to ${target} stops the Jedi server of every folder`, async () => {
+            const companion = createCompanion();
+            const jedi = createJediClients();
+            jedi.releaseFirstStop.resolve();
+            const {
+                watcher,
+                disposables,
+                resource,
+                otherResource,
+                changeLanguageServerSetting,
+                hasRestart,
+                restart,
+            } = createWatcher(LanguageServerType.Jedi, companionExtension(companion), { multiRoot: true });
+            try {
+                await watcher.activate(resource);
+                await watcher.activate(otherResource);
+                assert.strictEqual(jedi.live().length, 2);
+
+                await changeLanguageServerSetting(target);
+
+                assert.deepStrictEqual(jedi.live(), []);
+                const [activeServer] = watcher['activeLanguageServers'].keys();
+                if (target === LanguageServerType.Node) {
+                    assert.ok(activeServer instanceof PylanceLSExtensionManager);
+                    assertActiveServer(watcher, activeServer, target, ['Pylance']);
+                    sinon.assert.calledOnce(companion.start);
+                    assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
+                } else {
+                    assert.ok(activeServer instanceof NoneLSExtensionManager);
+                    assertActiveServer(watcher, activeServer, target, ['None']);
+                    assert.ok(!hasRestart());
+                }
+            } finally {
+                await Promise.all(disposables.map((disposable) => disposable.dispose()));
+            }
         });
-        const start = sandbox.spy(NoneLSExtensionManager.prototype, 'startLanguageServer');
+
+        test(`Switching a multi-root workspace from ${target} to Jedi starts a Jedi server for every folder`, async () => {
+            const companion = createCompanion();
+            const jedi = createJediClients();
+            jedi.releaseFirstStop.resolve();
+            const {
+                watcher,
+                disposables,
+                resource,
+                otherResource,
+                changeLanguageServerSetting,
+                restart,
+            } = createWatcher(target, companionExtension(companion), { multiRoot: true });
+            try {
+                await watcher.activate(resource);
+                await watcher.activate(otherResource);
+
+                await changeLanguageServerSetting(LanguageServerType.Jedi);
+
+                assert.strictEqual(watcher.languageServerType, LanguageServerType.Jedi);
+                assert.deepStrictEqual(
+                    [...watcher['workspaceLanguageServers'].keys()],
+                    [resource.fsPath, otherResource.fsPath],
+                );
+                const servers = [...watcher['activeLanguageServers'].keys()];
+                assert.strictEqual(servers.length, 2);
+                assert.ok(servers.every((server) => server instanceof JediLSExtensionManager));
+                assert.strictEqual(jedi.live().length, 2);
+                assert.strictEqual(companion.start.callCount, companion.stop.callCount);
+                assert.strictEqual(restartCommandOwner(restart), serverManager(servers[1]));
+            } finally {
+                await Promise.all(disposables.map((disposable) => disposable.dispose()));
+            }
+        });
+    }
+
+    test('A forced refresh of a multi-root workspace restarts the shared Pylance server once', async () => {
+        const companion = createCompanion();
+        const {
+            watcher,
+            disposables,
+            resource,
+            otherResource,
+            changePylanceLspClientSetting,
+            restart,
+        } = createWatcher(LanguageServerType.Node, companionExtension(companion), { multiRoot: true });
         try {
             await watcher.activate(resource);
-            changeInterpreter();
-            const activating = watcher.activate(resource);
-            await Promise.race([enteredStop.promise, activating]);
-            assert.ok(enteredStop.completed);
+            await watcher.activate(otherResource);
+            const [original] = watcher['activeLanguageServers'].keys();
 
-            const shuttingDown = Promise.all(disposables.map((disposable) => disposable.dispose()));
-            finishStop.resolve();
-            await Promise.all([activating, shuttingDown]);
+            await changePylanceLspClientSetting();
 
-            sinon.assert.calledOnce(start);
-            sinon.assert.calledOnce(stop);
-            assert.strictEqual(watcher['activeLanguageServers'].size, 0);
-            assert.strictEqual(watcher['workspaceLanguageServers'].size, 0);
+            const [activeServer] = watcher['activeLanguageServers'].keys();
+            assert.ok(activeServer instanceof PylanceLSExtensionManager);
+            assert.notStrictEqual(activeServer, original);
+            assertActiveServer(watcher, activeServer, LanguageServerType.Node, ['Pylance']);
+            sinon.assert.calledTwice(companion.start);
+            sinon.assert.calledOnce(companion.stop);
+            assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
         } finally {
-            finishStop.resolve();
             await Promise.all(disposables.map((disposable) => disposable.dispose()));
         }
     });
 
-    test('Shutdown while an activation waits for the same Jedi folder to retire does not start a replacement', async () => {
+    test('Switching a multi-root workspace from None to Jedi keeps the None server of a Python 2 folder', async () => {
+        const jedi = createJediClients();
+        jedi.releaseFirstStop.resolve();
+        const {
+            watcher,
+            disposables,
+            resource,
+            otherResource,
+            setInterpreterLookup,
+            changeLanguageServerSetting,
+        } = createWatcher(LanguageServerType.None, undefined, { multiRoot: true });
+        const python2 = {
+            path: '/python/two',
+            architecture: Architecture.x64,
+            sysPrefix: '/python2',
+            envType: EnvironmentType.Venv,
+            version: { raw: '2.7.18', major: 2, minor: 7, patch: 18, build: [], prerelease: [] },
+        };
+        const python3 = { ...python2, path: '/python/three', version: { ...python2.version, raw: '3.11.0', major: 3 } };
+        setInterpreterLookup(async (lookupResource) =>
+            lookupResource?.fsPath === resource.fsPath ? python2 : python3,
+        );
+        try {
+            await watcher.activate(resource);
+            await watcher.activate(otherResource);
+
+            await changeLanguageServerSetting(LanguageServerType.Jedi);
+
+            assert.strictEqual(watcher.languageServerType, LanguageServerType.Jedi);
+            const noneServer = watcher['workspaceLanguageServers'].get('None');
+            const jediServer = watcher['workspaceLanguageServers'].get(otherResource.fsPath);
+            assert.ok(noneServer instanceof NoneLSExtensionManager);
+            assert.ok(jediServer instanceof JediLSExtensionManager);
+            const activeServers = watcher['activeLanguageServers'];
+            assert.strictEqual(activeServers.size, 2);
+            assert.ok(activeServers.has(noneServer) && activeServers.has(jediServer));
+            assert.strictEqual(jedi.live().length, 1);
+        } finally {
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
+
+    test('get() during a switch from Jedi to Pylance returns the Pylance manager instead of recreating Jedi', async () => {
+        const companion = createCompanion();
+        const jedi = createJediClients();
+        jedi.releaseFirstStop.resolve();
+        const lookupEntered = createDeferred();
+        const releaseLookup = createDeferred();
+        const { watcher, disposables, resource, setInterpreterLookup, setLanguageServer, restart } = createWatcher(
+            LanguageServerType.Jedi,
+            companionExtension(companion),
+        );
+        try {
+            await watcher.activate(resource);
+            const jediServer = await watcher.get(resource);
+
+            // Hold the switch after it retired Jedi and before it creates the Pylance manager.
+            const interpreter = watcher['workspaceInterpreters'].get(resource.fsPath);
+            assert.ok(interpreter);
+            setInterpreterLookup(async () => {
+                lookupEntered.resolve();
+                await releaseLookup.promise;
+                return interpreter;
+            });
+            setLanguageServer(LanguageServerType.Node);
+            const switching = watcher['refreshLanguageServer'](resource);
+            await Promise.race([lookupEntered.promise, switching]);
+            assert.ok(lookupEntered.completed);
+            assert.strictEqual(watcher['activeLanguageServers'].has(jediServer), false);
+
+            const getting = watcher.get(resource);
+            releaseLookup.resolve();
+            const [, languageServer] = await Promise.all([switching, getting]);
+
+            assert.ok(languageServer instanceof PylanceLSExtensionManager);
+            assertActiveServer(watcher, languageServer, LanguageServerType.Node, ['Pylance']);
+            sinon.assert.calledOnce(jedi.factory);
+            sinon.assert.calledOnce(companion.start);
+            assert.strictEqual(restartCommandOwner(restart), serverManager(languageServer));
+        } finally {
+            releaseLookup.resolve();
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
+
+    test('Removing a Jedi folder while its server starts disposes the client once its start completes', async () => {
+        const startEntered = createDeferred();
+        const finishStart = createDeferred();
+        const client = createNativeClient(async () => {
+            startEntered.resolve();
+            await finishStart.promise;
+        });
+        sandbox
+            .stub(JediLanguageClientFactory.prototype, 'createLanguageClient')
+            .resolves((client as unknown) as LanguageClient);
+        const { watcher, disposables, resource, removeFolder, hasRestart } = createWatcher(LanguageServerType.Jedi);
+        const activating = watcher.activate(resource);
+        try {
+            await Promise.race([startEntered.promise, activating]);
+            assert.ok(startEntered.completed);
+
+            await removeFolder(resource);
+            assert.strictEqual(watcher['activeLanguageServers'].size, 0);
+            assert.strictEqual(watcher['workspaceLanguageServers'].size, 0);
+            assert.ok(!hasRestart());
+            assert.strictEqual(finishStart.completed, false);
+
+            finishStart.resolve();
+            await activating;
+            sinon.assert.notCalled(client.stop);
+            sinon.assert.calledOnce(client.dispose);
+        } finally {
+            finishStart.resolve();
+            await Promise.all([activating, ...disposables.map((disposable) => disposable.dispose())]);
+        }
+    });
+
+    test('Activating a Jedi folder again replaces its server instead of leaving the old one running', async () => {
+        const jedi = createJediClients();
+        jedi.releaseFirstStop.resolve();
+        const { watcher, disposables, resource, restart } = createWatcher(LanguageServerType.Jedi);
+        try {
+            await watcher.activate(resource);
+            const oldServer = await watcher.get(resource);
+            // The interpreter is unchanged, so no interpreter change stop retires the old server.
+            await watcher.activate(resource);
+
+            const activeServer = await watcher.get(resource);
+            assert.notStrictEqual(activeServer, oldServer);
+            assertActiveServer(watcher, activeServer, LanguageServerType.Jedi, [resource.fsPath]);
+            sinon.assert.calledTwice(jedi.factory);
+            assert.deepStrictEqual(jedi.live(), [jedi.clients[1]]);
+            assert.strictEqual(restartCommandOwner(restart), serverManager(activeServer));
+        } finally {
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+        assert.deepStrictEqual(jedi.live(), []);
+    });
+
+    test('Shutdown while activating a Jedi folder again does not start a replacement', async () => {
         const jedi = createJediClients();
         const { watcher, disposables, resource } = createWatcher(LanguageServerType.Jedi);
         try {
             await watcher.activate(resource);
-            // Removing the workspace folder retires its Jedi server.
-            const removing = watcher['onDidChangeWorkspaceFolders'](({
-                added: [],
-                removed: [{ uri: resource, name: 'project', index: 0 }],
-            } as unknown) as WorkspaceFoldersChangeEvent);
-            await Promise.race([jedi.firstStopEntered.promise, removing]);
+            // The activation replaces the folder's server and waits for its stop.
+            const activating = watcher.activate(resource);
+            await Promise.race([jedi.firstStopEntered.promise, activating]);
             assert.ok(jedi.firstStopEntered.completed);
 
-            const waiting = nextCall(watcher, 'getWorkspaceKey');
-            const activating = watcher.activate(resource);
-            await waiting;
             const shuttingDown = Promise.all(disposables.map((disposable) => disposable.dispose()));
             jedi.releaseFirstStop.resolve();
-            await Promise.all([removing, activating, shuttingDown]);
+            await Promise.all([activating, shuttingDown]);
 
             sinon.assert.calledOnce(jedi.factory);
-            sinon.assert.calledOnce(jedi.clients[0].start);
+            assert.deepStrictEqual(jedi.live(), []);
             assert.strictEqual(watcher['activeLanguageServers'].size, 0);
             assert.strictEqual(watcher['workspaceLanguageServers'].size, 0);
         } finally {
             jedi.releaseFirstStop.resolve();
+            await Promise.all(disposables.map((disposable) => disposable.dispose()));
+        }
+    });
+
+    test('get() during a Jedi activation returns the new server instead of replacing it', async () => {
+        const jedi = createJediClients();
+        jedi.releaseFirstStop.resolve();
+        const lookupEntered = createDeferred();
+        const releaseLookup = createDeferred();
+        const interpreter: PythonEnvironment = {
+            path: '/python/one',
+            architecture: Architecture.x64,
+            sysPrefix: '/python',
+            envType: EnvironmentType.Venv,
+            version: { raw: '3.11.0', major: 3, minor: 11, patch: 0, build: [], prerelease: [] },
+        };
+        const { watcher, disposables, resource, setInterpreterLookup } = createWatcher(LanguageServerType.Jedi);
+        const created = sandbox.spy(
+            (watcher as unknown) as { createLanguageServer(type: LanguageServerType): unknown },
+            'createLanguageServer',
+        );
+        setInterpreterLookup(async () => {
+            lookupEntered.resolve();
+            await releaseLookup.promise;
+            return interpreter;
+        });
+        try {
+            const activating = watcher.activate(resource);
+            await Promise.race([lookupEntered.promise, activating]);
+            assert.ok(lookupEntered.completed);
+
+            const getting = watcher.get(resource);
+            releaseLookup.resolve();
+            const [, languageServer] = await Promise.all([activating, getting]);
+
+            sinon.assert.calledOnce(created);
+            assert.strictEqual(languageServer, created.firstCall.returnValue);
+            assertActiveServer(watcher, languageServer, LanguageServerType.Jedi, [resource.fsPath]);
+            sinon.assert.calledOnce(jedi.factory);
+            assert.deepStrictEqual(jedi.live(), [jedi.clients[0]]);
+        } finally {
+            releaseLookup.resolve();
             await Promise.all(disposables.map((disposable) => disposable.dispose()));
         }
     });
@@ -1186,13 +1847,14 @@ suite('Language server watcher', () => {
             disposables,
         );
         watcher.register();
-        const startLanguageServerSpy = sandbox.spy(watcher, 'startLanguageServer');
+        const startLanguageServerSpy = sandbox.spy((watcher as unknown) as StartAndGet, 'startAndGetLanguageServer');
 
         await watcher.startLanguageServer(LanguageServerType.None);
 
         await onDidChangeConfigListener({ affectsConfiguration: () => false });
+        await watcher['transitions'];
 
-        // Check that startLanguageServer was only called once: When we called it above.
+        // Check that a language server was only started once: When we called startLanguageServer above.
         assert.ok(startLanguageServerSpy.calledOnce);
     });
 
@@ -1258,12 +1920,14 @@ suite('Language server watcher', () => {
 
         // Use a fake here so we don't actually start up language servers.
         const startLanguageServerFake = sandbox.fake.resolves(undefined);
-        sandbox.replace(watcher, 'startLanguageServer', startLanguageServerFake);
+        sandbox.replace((watcher as unknown) as StartAndGet, 'startAndGetLanguageServer', startLanguageServerFake);
         await watcher.startLanguageServer(LanguageServerType.None);
 
         await onDidChangeConfigListener({ affectsConfiguration: () => true });
+        // The listener does not wait for the refresh, which is the last queued lifecycle transition.
+        await watcher['transitions'];
 
-        // Check that startLanguageServer was called twice: When we called it above, and implicitly because of the event.
+        // Check that a language server was started twice: When we called startLanguageServer above, and implicitly because of the event.
         assert.ok(startLanguageServerFake.calledTwice);
     });
 
@@ -1696,13 +2360,13 @@ suite('Language server watcher', () => {
         );
         watcher.register();
 
-        const startLanguageServerSpy = sandbox.spy(watcher, 'startLanguageServer');
+        const startLanguageServerSpy = sandbox.spy((watcher as unknown) as StartAndGet, 'startAndGetLanguageServer');
 
         await watcher.startLanguageServer(LanguageServerType.None);
 
         await onDidChangeInfoListener(info);
 
-        // Check that startLanguageServer was called twice: Once above, and once after the interpreter info changed.
+        // Check that a language server was started twice: Once above, and once after the interpreter info changed.
         assert.ok(startLanguageServerSpy.calledTwice);
     });
 
@@ -1776,13 +2440,13 @@ suite('Language server watcher', () => {
         );
         watcher.register();
 
-        const startLanguageServerSpy = sandbox.spy(watcher, 'startLanguageServer');
+        const startLanguageServerSpy = sandbox.spy((watcher as unknown) as StartAndGet, 'startAndGetLanguageServer');
 
         await watcher.startLanguageServer(LanguageServerType.None);
 
         await onDidChangeInfoListener(info);
 
-        // Check that startLanguageServer was called once: Only when startLanguageServer() was called above.
+        // Check that a language server was started once: Only when startLanguageServer() was called above.
         assert.ok(startLanguageServerSpy.calledOnce);
     });
 
@@ -1859,13 +2523,13 @@ suite('Language server watcher', () => {
         );
         watcher.register();
 
-        const startLanguageServerSpy = sandbox.spy(watcher, 'startLanguageServer');
+        const startLanguageServerSpy = sandbox.spy((watcher as unknown) as StartAndGet, 'startAndGetLanguageServer');
 
         await watcher.startLanguageServer(LanguageServerType.None);
 
         await onDidChangeInfoListener(info);
 
-        // Check that startLanguageServer was called once: Only when startLanguageServer() was called above.
+        // Check that a language server was started once: Only when startLanguageServer() was called above.
         assert.ok(startLanguageServerSpy.calledOnce);
     });
 
@@ -1942,13 +2606,13 @@ suite('Language server watcher', () => {
         );
         watcher.register();
 
-        const startLanguageServerSpy = sandbox.spy(watcher, 'startLanguageServer');
+        const startLanguageServerSpy = sandbox.spy((watcher as unknown) as StartAndGet, 'startAndGetLanguageServer');
 
         await watcher.startLanguageServer(LanguageServerType.None);
 
         await onDidChangeInfoListener(info);
 
-        // Check that startLanguageServer was called once: Only when startLanguageServer() was called above.
+        // Check that a language server was started once: Only when startLanguageServer() was called above.
         assert.ok(startLanguageServerSpy.calledOnce);
     });
 });
